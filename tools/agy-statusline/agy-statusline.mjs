@@ -45,6 +45,8 @@ const ACTIVE_AGENT_STATES = new Set(['thinking', 'working', 'tool_use', 'reviewi
 
 const LOCK_STALE_MS = 3_000;
 const LOCK_WAIT_MS = 500;
+const MAX_STDIN_BYTES = 1024 * 1024;
+const MAX_WARN_LEN = 64;
 let lockSleepBuf = null;
 
 const ANSI = {
@@ -438,11 +440,15 @@ function updatePoolCalibration(
   return { wkCalibration: summarizeCalibration(st, remWk), changed };
 }
 
+function isSafeSingleLineText(str) {
+  return typeof str === 'string' && str.length > 0 && str.length <= MAX_WARN_LEN && !/[\x00-\x1f\x7f]/.test(str);
+}
+
 function sanitizeWarn(raw) {
   if (!isPlainObject(raw)) return null;
-  const kind = typeof raw.kind === 'string' ? raw.kind : '';
-  const text = typeof raw.text === 'string' ? raw.text : '';
-  const short = typeof raw.short === 'string' ? raw.short : '';
+  const kind = typeof raw.kind === 'string' && Object.hasOwn(WARN_PRIORITY, raw.kind) ? raw.kind : '';
+  const text = isSafeSingleLineText(raw.text) ? raw.text : '';
+  const short = isSafeSingleLineText(raw.short) ? raw.short : '';
   const at = toFiniteNumber(raw.at);
   return kind && text && short && at !== null
     ? { kind, text, short, severe: raw.severe === true, at }
@@ -468,6 +474,7 @@ const SLOW_PHASE_LABELS = {
   tool_use: { kind: 'TOOL', label: 'Slow tool' },
   thinking: { kind: 'THK', label: 'Slow think' },
   working: { kind: 'WRK', label: 'Slow work' },
+  reviewing: { kind: 'WRK', label: 'Slow review' },
 };
 
 function classifySlowPhase(prevPhase, elapsedMs) {
@@ -864,19 +871,30 @@ export function evaluateStatusLine(data, ledgerInput, nowMs = Date.now(), useCol
 }
 
 function loadLedgerFile(ledgerPath) {
+  let raw;
   try {
-    return JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    raw = readFileSync(ledgerPath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { ledger: { version: LEDGER_VERSION, pools: {}, sessions: {} }, writable: true };
+    }
+    // Preserve existing file on unreadable I/O errors; render in-memory only
+    return { ledger: { version: LEDGER_VERSION, pools: {}, sessions: {} }, writable: false };
+  }
+  try {
+    return { ledger: JSON.parse(raw), writable: true };
   } catch {
-    // Missing or corrupted ledger falls back cleanly
-    return { version: LEDGER_VERSION, pools: {}, sessions: {} };
+    // Corrupted JSON falls back cleanly and may be replaced on next change
+    return { ledger: { version: LEDGER_VERSION, pools: {}, sessions: {} }, writable: true };
   }
 }
 
 function saveLedgerFile(ledgerPath, data) {
-  const tmp = `${ledgerPath}.tmp.${process.pid}.${Date.now()}`;
+  const suffix = Math.random().toString(36).slice(2, 8);
+  const tmp = `${ledgerPath}.tmp.${process.pid}.${Date.now()}.${suffix}`;
   try {
-    mkdirSync(dirname(ledgerPath), { recursive: true });
-    writeFileSync(tmp, JSON.stringify(data), 'utf8');
+    mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
+    writeFileSync(tmp, JSON.stringify(data), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
     renameSync(tmp, ledgerPath);
   } catch {
     try {
@@ -887,50 +905,68 @@ function saveLedgerFile(ledgerPath, data) {
   }
 }
 
+function sleepLockRetry() {
+  if (!lockSleepBuf) lockSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(lockSleepBuf, 0, 0, 15);
+}
+
 function withLedgerLock(ledgerPath, fn) {
   const lockPath = `${ledgerPath}.lock`;
   try {
-    mkdirSync(dirname(ledgerPath), { recursive: true });
+    mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
   } catch {
     return null;
   }
 
   const deadline = Date.now() + LOCK_WAIT_MS;
   while (true) {
+    let fd = null;
     try {
-      const fd = openSync(lockPath, 'wx');
-      let myIno = 0;
+      fd = openSync(lockPath, 'wx', 0o600);
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return null;
+      if (Date.now() >= deadline) return null;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          try {
+            rmSync(lockPath, { force: true });
+          } catch {
+            if (Date.now() >= deadline) return null;
+            sleepLockRetry();
+          }
+          continue;
+        }
+      } catch (statErr) {
+        if (statErr?.code === 'ENOENT') continue;
+        if (Date.now() >= deadline) return null;
+        sleepLockRetry();
+        continue;
+      }
+      if (Date.now() >= deadline) return null;
+      sleepLockRetry();
+      continue;
+    }
+
+    let myIno = 0;
+    try {
       try {
         writeFileSync(fd, String(process.pid));
         myIno = fstatSync(fd).ino || 0;
       } finally {
         closeSync(fd);
       }
+      return fn();
+    } catch {
+      return null;
+    } finally {
       try {
-        return fn();
-      } finally {
-        try {
-          if (!myIno || statSync(lockPath).ino === myIno) {
-            rmSync(lockPath, { force: true });
-          }
-        } catch {
-          // Ignore lock cleanup failure
-        }
-      }
-    } catch (err) {
-      if (err?.code !== 'EEXIST') return null;
-      try {
-        const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+        if (!myIno || statSync(lockPath).ino === myIno) {
           rmSync(lockPath, { force: true });
-          continue;
         }
       } catch {
-        continue;
+        // Ignore lock cleanup failure
       }
-      if (Date.now() >= deadline) return null;
-      if (!lockSleepBuf) lockSleepBuf = new Int32Array(new SharedArrayBuffer(4));
-      Atomics.wait(lockSleepBuf, 0, 0, 15);
     }
   }
 }
@@ -947,13 +983,26 @@ function resolveArgvRealPath(rawArgv) {
 function readStdin() {
   if (process.stdin.isTTY) return Promise.resolve('');
   return new Promise((resolveStdin) => {
-    let raw = '';
-    process.stdin.setEncoding('utf8');
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolveStdin(value);
+    };
     process.stdin.on('data', (chunk) => {
-      raw += chunk;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      totalBytes += buf.length;
+      if (totalBytes > MAX_STDIN_BYTES) {
+        process.stdin.destroy();
+        finish('');
+        return;
+      }
+      chunks.push(buf);
     });
-    process.stdin.on('end', () => resolveStdin(raw));
-    process.stdin.on('error', () => resolveStdin(''));
+    process.stdin.on('end', () => finish(Buffer.concat(chunks).toString('utf8')));
+    process.stdin.on('error', () => finish(''));
   });
 }
 
@@ -973,11 +1022,13 @@ async function main() {
   const nowMs = Date.now();
   const useColor = (process.env.NO_COLOR ?? '') === '';
 
-  let result = evaluateStatusLine(payload, loadLedgerFile(ledgerPath), nowMs, useColor);
-  if (result.ledgerChanged) {
+  const initial = loadLedgerFile(ledgerPath);
+  let result = evaluateStatusLine(payload, initial.ledger, nowMs, useColor);
+  if (result.ledgerChanged && initial.writable) {
     const locked = withLedgerLock(ledgerPath, () => {
-      const evaluated = evaluateStatusLine(payload, loadLedgerFile(ledgerPath), nowMs, useColor);
-      if (evaluated.ledgerChanged) {
+      const current = loadLedgerFile(ledgerPath);
+      const evaluated = evaluateStatusLine(payload, current.ledger, Date.now(), useColor);
+      if (evaluated.ledgerChanged && current.writable) {
         saveLedgerFile(ledgerPath, evaluated.ledger);
       }
       return evaluated;

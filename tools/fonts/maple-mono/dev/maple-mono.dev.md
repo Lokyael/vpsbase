@@ -4,7 +4,7 @@
 
 ## 职责与受控边界
 
-- 仅公开仓库的 `main` 可发布字体包；推送仅在 `config.json`、随包 README 或构建工作流本身变更时触发，另可通过 `workflow_dispatch` 手动全量重编。
+- 仅公开仓库的 `main`（`github.ref == 'refs/heads/main'`，对 `push` 与 `workflow_dispatch` 的 `build`/`deploy` Job 均生效）可构建并发布字体包；推送仅在 `config.json`、随包 README 或构建工作流本身变更时触发，另可通过 `workflow_dispatch` 在 `main` 上手动全量重编。
 - 每轮构建使用触发提交。写入 `assets` 的构建串行执行，不取消运行中的构建，最多允许 100 个等待项。强推前再次读取公开 `main`，比较上述三个输入；若已变化则跳过发布并保留现有 ZIP，无关文件改动不阻断发布。无法读取或比较时失败，不推送。检查和推送不是跨分支原子操作：检查之后的新变更由后续构建处理。每次发布仍将 `assets` 更新为仅含当前 ZIP 的单一根提交。
 
 ## 核心机制与失败模型
@@ -27,7 +27,7 @@ python build.py \
   --least-styles
 ```
 
-打包只包含 CN TTF、config.json 和随包 README；不打包本开发说明。修改配置、构建参数和触发路径须同步核验；若交付路径变化，同时核对公开下载引用及实际调用者，发布另行授权。`desktop/apps/terminal/terminal.ps1` 检查系统字体，缺失时下载 assets 分支 zip，在临时目录解包安装，再将名称写入 Terminal 配置。
+打包只包含精确四字重 CN TTF（`MapleMonoNL-NFMono-CN-{Regular,Bold,Italic,BoldItalic}.ttf`，零重名冲突、缺字重或多余字体立即阻断）、config.json 和随包 README；不打包本开发说明。修改配置、构建参数和触发路径须同步核验；若交付路径变化，同时核对公开下载引用及实际调用者，发布另行授权。`desktop/apps/terminal/terminal.ps1` 检查系统字体，缺失时下载 assets 分支 zip，在临时目录解包安装，再将名称写入 Terminal 配置。
 
 ## 关键取舍
 

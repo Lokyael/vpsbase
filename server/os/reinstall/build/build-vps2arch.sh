@@ -71,14 +71,24 @@ parse_args() {
     done
 }
 
-BUILD_DIR=$(mktemp -d "$BUILD_ASSET_DIR/.build_tmp_XXXXXX")
-STAGES_DIR="$BUILD_DIR/stages"
-cleanup() { rm -rf "$BUILD_DIR"; }
+BUILD_DIR=""
+STAGES_DIR=""
+cleanup() { [[ -z "$BUILD_DIR" ]] || rm -rf "$BUILD_DIR"; }
 trap cleanup EXIT
-mkdir -p "$STAGES_DIR"
+
+init_build_dir() {
+    if (( CHECK_ONLY )); then
+        BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/vps2arch-check.XXXXXX")
+    else
+        BUILD_DIR=$(mktemp -d "$BUILD_ASSET_DIR/.build_tmp_XXXXXX")
+    fi
+    STAGES_DIR="$BUILD_DIR/stages"
+    mkdir -p "$STAGES_DIR"
+}
 
 main() {
     parse_args "$@"
+    init_build_dir
     fetch_upstream
     prune_upstream
     cp "$BUILD_DIR/reinstall.sh" "$STAGES_DIR/01-pruned-reinstall.sh"
@@ -100,7 +110,7 @@ apply_awk() {
     shift 2
     local staged="$BUILD_DIR/.stage.tmp"
     if ! awk "$@" "$target" > "$staged"; then
-        printf '✘ 构建阶段失败: %s\n' "$stage" >&2
+        printf '✗ 构建阶段失败: %s\n' "$stage" >&2
         exit 1
     fi
     mv -f "$staged" "$target"
@@ -109,7 +119,7 @@ apply_awk() {
 assert_no_heredoc_marker() {
     local file=$1 marker=$2
     if grep -Fxq "$marker" "$file"; then
-        printf '✘ 内联源文件包含冲突的 heredoc 定界符 (%s): %s\n' "$marker" "$file" >&2
+        printf '✗ 内联源文件包含冲突的 heredoc 定界符 (%s): %s\n' "$marker" "$file" >&2
         exit 1
     fi
 }
@@ -121,10 +131,10 @@ fetch_upstream() {
     local entry file expected actual
     local -a curl_fetch=(curl -fsSL --retry 3 --retry-delay 2)
     if [[ -n "$UPSTREAM_DIR" ]]; then
-        [[ -d "$UPSTREAM_DIR" ]] || { printf '✘ 上游目录不存在: %s\n' "$UPSTREAM_DIR" >&2; exit 1; }
-        printf '▶ 1. 读取本地上游组件 (Commit: %s, Dir: %s)...\n' "$UPSTREAM_COMMIT" "$UPSTREAM_DIR"
+        [[ -d "$UPSTREAM_DIR" ]] || { printf '✗ 上游目录不存在: %s\n' "$UPSTREAM_DIR" >&2; exit 1; }
+        printf '↦ 1. 读取本地上游组件 (Commit: %s, Dir: %s)...\n' "$UPSTREAM_COMMIT" "$UPSTREAM_DIR"
     else
-        printf '▶ 1. 抓取上游组件 (Commit: %s)...\n' "$UPSTREAM_COMMIT"
+        printf '↦ 1. 抓取上游组件 (Commit: %s)...\n' "$UPSTREAM_COMMIT"
     fi
 
     for entry in "${UPSTREAM_FILES[@]}"; do
@@ -137,14 +147,14 @@ fetch_upstream() {
         fi
         actual=$(sha256sum "$BUILD_DIR/$file" | awk '{print $1}')
         if [[ "$actual" != "$expected" ]]; then
-            printf '✘ 上游文件 SHA-256 不匹配 (%s): expected=%s actual=%s\n' "$file" "$expected" "$actual" >&2
+            printf '✗ 上游文件 SHA-256 不匹配 (%s): expected=%s actual=%s\n' "$file" "$expected" "$actual" >&2
             exit 1
         fi
     done
 }
 
 prune_upstream() {
-    printf '▶ 2. 剪枝优化：按函数体精确剔除无关系统、Web 控制台与 frpc...\n'
+    printf '↦ 2. 剪枝优化：按函数体精确剔除无关系统、Web 控制台与 frpc...\n'
 
     # 2.1 剪除 trans.sh 中的无关安装分支、Web 控制台、frpc 与死代码（按函数体闭合边界）
     apply_awk "$BUILD_DIR/trans.sh" "2.1 trans.sh 剪枝" '
@@ -347,7 +357,7 @@ prune_upstream() {
 # 2. 源码补丁与门禁植入（阶段 3–5）
 # ------------------------------------------------------------------------------
 patch_source_hardening() {
-    printf '▶ 3. 源码级补丁：恢复 TLS 校验证书、打通凭据持久化并消除外部脚本依赖...\n'
+    printf '↦ 3. 源码级补丁：恢复 TLS 校验证书、打通凭据持久化并消除外部脚本依赖...\n'
 
     apply_awk "$BUILD_DIR/reinstall.sh" "3.1 源机帮助、TLS、凭据、权限、confhome 与 initrd 加固" \
         -v usage_file="$BUILD_DIR/arch-usage.txt" \
@@ -365,6 +375,28 @@ patch_source_hardening() {
             sub(/\n\n$/, "\n", before)
             printf "\n%s%s\n%s", copy, line, before
         }
+        /^is_in_china\(\) \{$/ {
+            print "is_in_china() {"
+            print "    # 本构建移除明文第三方 GeoIP 探测；默认使用官方 HTTPS 全球镜像，仅显式传 --force-cn 时切换 CN 镜像。"
+            print "    [ \"$force_cn\" = 1 ]"
+            print "}"
+            in_china = 1; china_replaced++; next
+        }
+        in_china {
+            if ($0 == "}") in_china = 0
+            next
+        }
+        $0 == "remove_exist_reinstall" {
+            print "if [ \"$distro\" = arch ]; then"
+            print "    info download vmlnuz and initrd"
+            print "    curl -Lo \"$tmp/reinstall-vmlinuz\" \"$nextos_vmlinuz\""
+            print "    install -m 0600 -- /dev/null \"$tmp/reinstall-initrd\""
+            print "    curl -Lo \"$tmp/reinstall-initrd\" \"$nextos_initrd\""
+            print "    [ -s \"$tmp/reinstall-vmlinuz\" ] && [ -s \"$tmp/reinstall-initrd\" ] || error_and_exit \047救援内核或 initrd 下载为空。\047"
+            print "fi"
+            print
+            stage_download++; next
+        }
         /^usage_and_exit\(\) \{$/ {
             while ((getline line < usage_file) > 0) print line
             close(usage_file)
@@ -373,6 +405,22 @@ patch_source_hardening() {
         in_usage {
             if ($0 == "}") in_usage = 0
             next
+        }
+        $0 == "        # 不要用https 因为甲骨文云arm initramfs阶段不会从硬件同步时钟，导致访问https出错" {
+            print "        # 本构建仅支持 x86-64，救援内核与 initrd 强制使用 HTTPS"
+            alpine_comment++; next
+        }
+        $0 == "            mirror=http://mirror.nju.edu.cn/alpine/v$releasever" {
+            $0 = "            mirror=https://mirror.nju.edu.cn/alpine/v$releasever"
+            alpine_tls++
+        }
+        $0 == "            mirror=http://dl-cdn.alpinelinux.org/alpine/v$releasever" {
+            $0 = "            mirror=https://dl-cdn.alpinelinux.org/alpine/v$releasever"
+            alpine_tls++
+        }
+        $0 == "    is_in_china && mirror=http://mirror.nju.edu.cn/alpine || mirror=https://dl-cdn.alpinelinux.org/alpine" {
+            sub(/http:\/\/mirror\.nju\.edu\.cn\/alpine/, "https://mirror.nju.edu.cn/alpine")
+            alpine_tls++
         }
         $0 == "    # 32位 cygwin 已停止更新，证书可能有问题，先添加 --insecure" {
             curl_comment++; next
@@ -447,9 +495,16 @@ patch_source_hardening() {
             print "    fi"
             hash++; next
         }
-        $0 == "    curl -Lo /reinstall-initrd $nextos_initrd" {
-            print "    if [ \"$distro\" = arch ]; then install -m 0600 -- /dev/null /reinstall-initrd; fi"
-            archive++
+        $0 == "    curl -Lo /reinstall-vmlinuz $nextos_vmlinuz" {
+            print "    if [ \"$distro\" = arch ]; then"
+            print "        mv -f -- \"$tmp/reinstall-vmlinuz\" /reinstall-vmlinuz"
+            print "        mv -f -- \"$tmp/reinstall-initrd\" /reinstall-initrd"
+            print "    else"
+            print "    " $0
+            if ((getline) != 1 || $0 != "    curl -Lo /reinstall-initrd $nextos_initrd") exit 1
+            print "    " $0
+            print "    fi"
+            archive++; next
         }
         $0 == "        cp -f /reinstall-initrd \"$dir\"" {
             print "        if [ \"$distro\" = arch ]; then"
@@ -474,12 +529,14 @@ patch_source_hardening() {
         }
         { print }
         END {
-            if (usage_replaced != 1 || in_usage || curl_comment != 1 || curl_tls != 1 || test_url_tls != 1 ||
+            if (usage_replaced != 1 || in_usage || china_replaced != 1 || in_china || stage_download != 1 ||
+                alpine_comment != 1 || alpine_tls != 3 ||
+                curl_comment != 1 || curl_tls != 1 || test_url_tls != 1 ||
                 trace != 1 || debug != 1 || mutex_removed != 1 || private_tmp != 1 || configs != 1 ||
                 both_creds != 1 || pin_main != 1 || pin_cn != 1 || unpack != 1 || pack != 1 ||
                 hash != 1 || hash_stdin != 1 || archive != 1 || boot_copy != 1 || extlinux_order != 1 || limine_order != 1) {
-                printf "3.1 mismatch: usage=%d tls=%d/%d/%d trace=%d debug=%d mutex=%d tmp=%d cfg=%d creds=%d pin=%d/%d arc=%d/%d/%d hash=%d/%d copy=%d ext=%d lim=%d\n",
-                    usage_replaced, curl_comment, curl_tls, test_url_tls, trace, debug, mutex_removed, private_tmp, configs, both_creds,
+                printf "3.1 mismatch: usage=%d china=%d stage=%d alp=%d/%d tls=%d/%d/%d trace=%d debug=%d mutex=%d tmp=%d cfg=%d creds=%d pin=%d/%d arc=%d/%d/%d hash=%d/%d copy=%d ext=%d lim=%d\n",
+                    usage_replaced, china_replaced, stage_download, alpine_comment, alpine_tls, curl_comment, curl_tls, test_url_tls, trace, debug, mutex_removed, private_tmp, configs, both_creds,
                     pin_main, pin_cn, unpack, pack, archive, hash, hash_stdin, boot_copy, extlinux_order, limine_order > "/dev/stderr"
                 exit 1
             }
@@ -527,7 +584,7 @@ patch_rescue_inlines() {
 }
 
 patch_source_wizard() {
-    printf '▶ 4. 植入入口向导：交互采集、CLI 收敛与共同的目标确认...\n'
+    printf '↦ 4. 植入入口向导：交互采集、CLI 收敛与共同的目标确认...\n'
 
     apply_awk "$BUILD_DIR/reinstall.sh" "4 植入向导、用户名校验与源机门禁" \
         -v username_file="$BUILD_DIR/username.txt" \
@@ -619,6 +676,12 @@ patch_source_wizard() {
             print "        esac"
             os_gate++; next
         }
+        $0 == "    -h | --help)" {
+            print
+            if ((getline) != 1 || $0 != "        usage_and_exit") exit 1
+            print "        usage_and_exit 0"
+            help_exit++; next
+        }
         $0 == "    --ssh-port)" {
             print
             if ((getline) != 1 || $0 != "        is_port_valid $2 || error_and_exit \"Invalid $1 value: $2\"") exit 1
@@ -676,13 +739,13 @@ patch_source_wizard() {
         { print; previous = $0 }
         END {
             if (validators != 1 || prompts != 1 || skipping ||
-                wizards != 1 || os_gate != 1 || ports != 1 || parses != 1 || key_help_pruned != 4 ||
+                wizards != 1 || os_gate != 1 || help_exit != 1 || ports != 1 || parses != 1 || key_help_pruned != 4 ||
                 key_functions != 1 || key_calls != 2 || disk_args != 1 || confirms != 1 ||
                 remote != 1 || cmdline != 1 || route_probe != 1 || mac_probe != 1 || address_probe != 1 ||
                 ip_recheck != 1 || prepare_conf != 1 || embed_conf != 1 || bios_disk != 1 || bios_reads != 2 || bios_cache != 1 ||
                 init_early != 1 || reset_command != 1 || reset_hints != 10 || scheduled != 1) {
-                printf "4 mismatch: val=%d prm=%d wiz=%d os=%d ports=%d parses=%d kh=%d kf=%d/%d disk=%d cfm=%d hints=%d sched=%d\n",
-                    validators, prompts, wizards, os_gate, ports, parses, key_help_pruned, key_functions, key_calls, disk_args, confirms, reset_hints, scheduled > "/dev/stderr"
+                printf "4 mismatch: val=%d prm=%d wiz=%d os=%d help=%d ports=%d parses=%d kh=%d kf=%d/%d disk=%d cfm=%d hints=%d sched=%d\n",
+                    validators, prompts, wizards, os_gate, help_exit, ports, parses, key_help_pruned, key_functions, key_calls, disk_args, confirms, reset_hints, scheduled > "/dev/stderr"
                 exit 1
             }
         }
@@ -690,7 +753,7 @@ patch_source_wizard() {
 }
 
 patch_rescue_hardening_and_gates() {
-    printf '▶ 5. 源码级补丁：固化 trans.sh 凭据设置与 Arch 终态安全加固...\n'
+    printf '↦ 5. 源码级补丁：固化 trans.sh 凭据设置与 Arch 终态安全加固...\n'
 
     # 5.1 用户创建、密码摘要读取与目标系统 SSH/Sudoers 加固
     apply_awk "$BUILD_DIR/trans.sh" "5.1 固化 Arch 目标加固" -v patch_file="$BUILD_DIR/basic_init_patch.txt" '
@@ -824,14 +887,14 @@ patch_rescue_hardening_and_gates() {
 # 3. 补丁导出、静态内联与产物发布（阶段 6–8）
 # ------------------------------------------------------------------------------
 generate_audit_patch() {
-    printf '▶ 6. 生成审计补丁 (Unified Diff)...\n'
+    printf '↦ 6. 生成审计补丁 (Unified Diff)...\n'
     local component rc
     for component in reinstall trans; do
         diff -u -L "upstream/$component.sh" -L "vps2arch/$component.sh" \
             "$STAGES_DIR/01-pruned-$component.sh" "$BUILD_DIR/$component.sh" > "$BUILD_DIR/$component.patch" || {
             rc=$?
             if (( rc != 1 )); then
-                printf '✘ 无法生成 %s 的审计补丁。\n' "$component" >&2
+                printf '✗ 无法生成 %s 的审计补丁。\n' "$component" >&2
                 exit "$rc"
             fi
         }
@@ -848,7 +911,7 @@ EOF_PATCH_HEADER
 }
 
 inline_artifacts() {
-    printf '▶ 7. 依赖展平与静态内联嵌入...\n'
+    printf '↦ 7. 依赖展平与静态内联嵌入...\n'
     assert_no_heredoc_marker "$BUILD_DIR/ttys.sh" "EOF_INLINED_TTYS"
     assert_no_heredoc_marker "$BUILD_DIR/fix-eth-name.sh" "EOF_FIX_ETH_SH"
     assert_no_heredoc_marker "$BUILD_DIR/fix-eth-name.service" "EOF_FIX_ETH_SVC"
@@ -926,7 +989,7 @@ EOF_HEADER
 }
 
 verify_and_publish() {
-    printf '▶ 8. 产物完整性、POSIX 救援片段与安全加固断言校验...\n'
+    printf '↦ 8. 产物完整性、POSIX 救援片段与安全加固断言校验...\n'
     # 8.1 语法校验（Bash 全量 + 本地救援片段 POSIX sh -n）
     bash -n "$BUILD_DIR/vps2arch.sh"
     bash -n "$BUILD_DIR/trans.sh"
@@ -944,71 +1007,77 @@ verify_and_publish() {
 
     # 8.2 剪枝与占位展开断言
     if grep -q '@@INLINE:' "$BUILD_DIR/vps2arch.sh"; then
-        echo "✘ 断言失败: 存在未展开的 @@INLINE 占位符" >&2; exit 1
+        echo "✗ 断言失败: 存在未展开的 @@INLINE 占位符" >&2; exit 1
     fi
     if grep -qE 'install_alpine\(\) \{[[:space:]]*echo' "$BUILD_DIR/vps2arch.sh" || ! grep -q 'Alpine is not supported in this build' "$BUILD_DIR/vps2arch.sh"; then
-        echo "✘ 断言失败: Alpine 安装分支剪枝异常" >&2; exit 1
+        echo "✗ 断言失败: Alpine 安装分支剪枝异常" >&2; exit 1
     fi
     if ! grep -q 'NixOS is not supported in this build' "$BUILD_DIR/vps2arch.sh"; then
-        echo "✘ 断言失败: NixOS 安装分支剪枝异常" >&2; exit 1
+        echo "✗ 断言失败: NixOS 安装分支剪枝异常" >&2; exit 1
     fi
     if grep -En 'setup_nginx|setup_web_if_enough_ram|setup_websocketd|setup_lighttpd|logviewer|websocketd|web[_-](port|path)|http-port|get_http_log_url|is_need_web_viewer|WEB:' "$BUILD_DIR/vps2arch.sh" >&2; then
-        echo "✘ 断言失败: 未认证 Web 控制台代码泄漏" >&2; exit 1
+        echo "✗ 断言失败: 未认证 Web 控制台代码泄漏" >&2; exit 1
     fi
     if grep -En 'frpc-conf|frpc-config|get_frpc_url|add_frpc_systemd_service_if_need|get-frpc-url\.sh|frpc\.service|/configs/frpc\.' "$BUILD_DIR/vps2arch.sh" >&2; then
-        echo "✘ 断言失败: 已裁剪 frpc 代码泄漏" >&2; exit 1
+        echo "✗ 断言失败: 已裁剪 frpc 代码泄漏" >&2; exit 1
     fi
     if grep -n -- '--insecure' "$BUILD_DIR/vps2arch.sh" >&2; then
-        echo "✘ 断言失败: 源机 curl 仍残留 --insecure" >&2; exit 1
+        echo "✗ 断言失败: 源机 curl 仍残留 --insecure" >&2; exit 1
+    fi
+    if grep -Eq 'mirror=http://.*alpine' "$BUILD_DIR/vps2arch.sh"; then
+        echo "✗ 断言失败: setos_alpine 仍残留明文 HTTP 镜像" >&2; exit 1
+    fi
+    if grep -Fq 'http://www.qualcomm.cn/cdn-cgi/trace' "$BUILD_DIR/vps2arch.sh"; then
+        echo "✗ 断言失败: 源机 is_in_china 仍残留明文第三方 GeoIP 探测" >&2; exit 1
     fi
     if grep -n -- 'mv -fT' "$BUILD_DIR/vps2arch.sh" >&2; then
-        echo "✘ 断言失败: 仍残留不兼容 BusyBox 的 mv -fT" >&2; exit 1
+        echo "✗ 断言失败: 仍残留不兼容 BusyBox 的 mv -fT" >&2; exit 1
     fi
 
     # 8.3 依赖内联断言：确保无 live 阶段二次网络拉取
     if grep -q 'curl -Lo $initrd_dir/trans.sh' "$BUILD_DIR/vps2arch.sh"; then
-        echo "✘ 断言失败: trans.sh 未能成功静态内联" >&2; exit 1
+        echo "✗ 断言失败: trans.sh 未能成功静态内联" >&2; exit 1
     fi
     if grep -q 'curl -Lo $initrd_dir/initrd-network.sh' "$BUILD_DIR/vps2arch.sh"; then
-        echo "✘ 断言失败: initrd-network.sh 未能成功静态内联" >&2; exit 1
+        echo "✗ 断言失败: initrd-network.sh 未能成功静态内联" >&2; exit 1
     fi
     if grep -q 'wget $confhome/ttys.sh' "$BUILD_DIR/vps2arch.sh"; then
-        echo "✘ 断言失败: ttys.sh 未能成功静态内联" >&2; exit 1
+        echo "✗ 断言失败: ttys.sh 未能成功静态内联" >&2; exit 1
     fi
 
     # 8.4 关键向导与探针函数保留断言
     local fn sec
     for fn in prompt_username assert_username_valid resolve_mount_unique_disk get_approximate_ram_size; do
         if ! grep -q "${fn}() {" "$BUILD_DIR/vps2arch.sh"; then
-            echo "✘ 断言失败: 关键函数缺失: $fn" >&2; exit 1
+            echo "✗ 断言失败: 关键函数缺失: $fn" >&2; exit 1
         fi
     done
 
     # 8.5 Arch 终态安全加固断言
     for sec in "PermitRootLogin no" "PasswordAuthentication no" "AuthenticationMethods publickey" "PubkeyAcceptedAlgorithms ssh-ed25519" "00-hardened.conf" "%wheel ALL=(ALL:ALL) ALL" "visudo -c"; do
         if ! grep -Fq "$sec" "$BUILD_DIR/vps2arch.sh"; then
-            echo "✘ 断言失败: 核心安全加固缺失: $sec" >&2; exit 1
+            echo "✗ 断言失败: 核心安全加固缺失: $sec" >&2; exit 1
         fi
     done
 
     # 8.6 审计补丁断言（且不含上游原文展开噪音）
     if [[ ! -s "$BUILD_DIR/vps2arch.patch" ]] || ! grep -q -- '--- upstream/' "$BUILD_DIR/vps2arch.patch"; then
-        printf '✘ 断言失败: 审计补丁 %s 为空或无效\n' "$OUTPUT_PATCH" >&2; exit 1
+        printf '✗ 断言失败: 审计补丁 %s 为空或无效\n' "$OUTPUT_PATCH" >&2; exit 1
     fi
     if grep -Fq 'Waiting for the NICs to be stable' "$BUILD_DIR/vps2arch.patch"; then
-        echo "✘ 断言失败: 上游 fix-eth-name.sh 原文泄漏进审计补丁" >&2; exit 1
+        echo "✗ 断言失败: 上游 fix-eth-name.sh 原文泄漏进审计补丁" >&2; exit 1
     fi
 
     if (( CHECK_ONLY )); then
         local drift=0
         cmp -s "$BUILD_DIR/vps2arch.sh" "$OUTPUT_SCRIPT" || {
-            printf '✘ 产物漂移: %s 与构建结果不一致\n' "$OUTPUT_SCRIPT" >&2; drift=1
+            printf '✗ 产物漂移: %s 与构建结果不一致\n' "$OUTPUT_SCRIPT" >&2; drift=1
         }
         cmp -s "$BUILD_DIR/vps2arch.patch" "$OUTPUT_PATCH" || {
-            printf '✘ 产物漂移: %s 与构建结果不一致\n' "$OUTPUT_PATCH" >&2; drift=1
+            printf '✗ 产物漂移: %s 与构建结果不一致\n' "$OUTPUT_PATCH" >&2; drift=1
         }
         (( drift == 0 )) || exit 1
-        printf '\n✔ --check 校验通过：仓内产物与构建器输出完全一致。\n'
+        printf '\n✓ --check 校验通过：仓内产物与构建器输出完全一致。\n'
         return
     fi
 
@@ -1020,7 +1089,7 @@ verify_and_publish() {
     file_size=$(du -h "$OUTPUT_SCRIPT" | awk '{print $1}')
     patch_lines=$(wc -l < "$OUTPUT_PATCH")
 
-    printf '\n✔ 静态构建与审计完成！\n'
+    printf '\n✓ 静态构建与审计完成！\n'
     printf '   生产产物: %s (%s, SHA256: %s)\n' "$OUTPUT_SCRIPT" "$file_size" "$actual_sha256"
     printf '   审计补丁: %s (%s 行 diff)\n' "$OUTPUT_PATCH" "$patch_lines"
 }
@@ -1098,7 +1167,7 @@ Options (Arch Linux):
   --force-cn                     强制使用国内镜像源
   -h, --help                     显示本帮助并退出
 EOF
-    exit 1
+    exit "${1:-1}"
 }
 EOF_ARCH_USAGE
 
@@ -1268,12 +1337,16 @@ arch_ifupdown_static() {
 }
 
 arch_networkd_static() {
-    local dir=$1 nic=$2 mac=$3 addr=$4 gateway=$5 f
+    local dir=$1 nic=$2 mac=$3 addr=$4 gateway=$5 f d
     local -a files=()
     [[ -n "$nic" && -n "$mac" && -d "$dir" && -r "$dir" && -x "$dir" ]] || return 1
+    for d in "$dir"/*.network.d; do
+        [[ -e "$d" || -L "$d" ]] && return 1
+    done
     for f in "$dir"/*.network; do
         [[ -e "$f" || -L "$f" ]] || continue
         [[ -f "$f" && -r "$f" ]] || return 1
+        [[ -e "$f.d" || -L "$f.d" ]] && return 1
         files+=("$f")
     done
     (( ${#files[@]} > 0 )) || return 1
@@ -1326,10 +1399,10 @@ arch_networkd_static() {
         section == "Match" {
             if (key == "Name") {
                 if (val == nic) file_matched = 1
-                else if (val ~ /[*?!|[:space:]]/) file_bad = 1
+                else file_bad = 1
             } else if (key == "MACAddress" || key == "PermanentMACAddress") {
                 if (tolower(val) == mac) file_matched = 1
-                else if (val ~ /[*?!|[:space:]]/) file_bad = 1
+                else file_bad = 1
             } else if (val ~ /^!/) {
                 file_bad = 1
             }
@@ -1607,8 +1680,8 @@ confirm_arch_target() {
         chosen=$xda
     else
         install_pkg findmnt
-        if ! chosen=$(resolve_mount_unique_disk /); then
-            rc=$?
+        chosen=$(resolve_mount_unique_disk /) || rc=$?
+        if (( rc != 0 )); then
             case "$rc" in
                 10) error_and_exit '无法确认根文件系统设备。' ;;
                 11) error_and_exit '无法唯一确认根文件系统，请明确指定 --target-disk。' ;;
@@ -1649,15 +1722,15 @@ if [ $# -eq 0 ]; then
         IFS= read -s -rp "再次输入确认密码: " p2 < /dev/tty || error_and_exit '无法读取确认密码。'
         printf '\n'
         if [[ -z "$p1" || "$p1" != "$p2" ]]; then
-            printf '✘ 两次密码输入不匹配或为空，请重新输入\n' >&2
+            printf '✗ 两次密码输入不匹配或为空，请重新输入\n' >&2
             continue
         fi
         if [[ "$p1" == *$'\n'* || "$p1" == *$'\r'* ]]; then
-            printf '✘ sudo 密码不能包含换行或回车，请重新输入\n' >&2
+            printf '✗ sudo 密码不能包含换行或回车，请重新输入\n' >&2
             continue
         fi
         if ! (LC_ALL=C; (( ${#p1} <= 256 ))); then
-            printf '✘ sudo 密码不能超过 256 字节，请重新输入\n' >&2
+            printf '✗ sudo 密码不能超过 256 字节，请重新输入\n' >&2
             continue
         fi
         TARGET_PASSWORD="$p1"
@@ -1674,7 +1747,7 @@ if [ $# -eq 0 ]; then
         done < "$AUTH_KEY_FILE"
     fi
     if [[ -n "$DEFAULT_KEY" ]]; then
-        printf '\n→ 检测到宿主有效 Ed25519 公钥：\n%s\n' "$DEFAULT_KEY"
+        printf '\n∘ 检测到宿主有效 Ed25519 公钥：\n%s\n' "$DEFAULT_KEY"
     fi
 
     TARGET_SSH_KEY=""
@@ -1687,7 +1760,7 @@ if [ $# -eq 0 ]; then
         fi
         TARGET_SSH_KEY=$(printf '%s' "$TARGET_SSH_KEY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
         valid_ed25519_key "$TARGET_SSH_KEY" && break
-        printf '✘ 公钥无效（必须为 ssh-ed25519 格式），请重新输入\n' >&2
+        printf '✗ 公钥无效（必须为 ssh-ed25519 格式），请重新输入\n' >&2
     done
 
     # 4. SSH 端口
@@ -1775,6 +1848,7 @@ read_arch_password_hash() {
 
 require_arch_rescue_credentials() {
     [ -s /configs/ssh_keys ] && [ ! -e /configs/password-plaintext ] && [ ! -L /configs/password-plaintext ] &&
+        grep -Eq '^ssh-ed25519 [A-Za-z0-9+/]+=*([[:space:]].*)?$' /configs/ssh_keys &&
         read_arch_password_hash >/dev/null || error_and_exit 'Missing or invalid confirmed Arch login key or sudo password.'
 }
 

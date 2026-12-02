@@ -1,41 +1,18 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 <#
 .SYNOPSIS
     mpv 播放器
-
 .DESCRIPTION
-    mpv 极简现代播放器 (Windows) 画质与体验偏好基线配置工具。
-    1. 专为 PowerShell 7+ (pwsh) 编写，遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)。
-    2. 基于 Scoop 纳管的二进制本体 (D:\prog\scoop\apps\mpv\current\mpv.exe)。本体生命周期与包集成由 Scoop 负责，脚本不自造系统 ProgID 与 RegisteredApplications。
-    3. 在 portable_config\mpv.conf 末尾以 [default] 托管默认画质与体验基线，保留块外用户配置与命名 Profile。巡检及写后复验仅覆盖本文件默认作用域的受控标量，不解析 include、Profile 应用、命令行或运行期覆盖。
-    4. 卸载生命周期遵循“先判断、后调用、再清理”：先核验运行态与目标实例，由 Scoop 卸载本体并独立核验终态；确认 Absent 后定点清理声明残留与 persist 目录；不强杀进程，不补删目录。
-
+    通过 Scoop extras/mpv 管理本体，在 persist\mpv\portable_config\mpv.conf 末尾维护唯一 [default] 托管块。
+    Check 只读；Sync 与 Uninstall 运行中阻断不强杀；卸载默认保留 persist 目录并经 HumanHandoff 输出手动清理命令。
 .PARAMETER Action
-    指定生命周期操作模式，可选值:
-    - Sync      : 增量对齐受控基线 (默认，缺失则装、偏离则修)
-    - Check     : 只查不改体检巡检 (只读比对受控属性 Diff)
-    - Uninstall : 清洁卸载与清理声明残留 (退役本体并定点清理声明数据与 persist 目录)
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行流水线。
-
-.EXAMPLE
-    # 只查不改体检巡检
-    pwsh -File .\desktop\apps\mpv\mpv.ps1 -Action Check
-
-    # 交互式检查并应用工程基线
-    pwsh -File .\desktop\apps\mpv\mpv.ps1
-
-    # 安全清洁卸载 (退役本体并清理声明残留)
-    pwsh -File .\desktop\apps\mpv\mpv.ps1 -Action Uninstall
+    操作模式：Sync（默认）、Check、Uninstall。
 #>
 
 [CmdletBinding()]
 param(
     [ValidateSet("Sync", "Check", "Uninstall")]
-    [string]$Action = "Sync",
-
-    [switch]$Yes
+    [string]$Action = "Sync"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,17 +21,13 @@ $ProgressPreference = "SilentlyContinue"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】本脚本已全面转向 PowerShell 7+ (pwsh)，不兼容旧版 Windows PowerShell 5.1。请使用 'pwsh' 执行本脚本。"
-}
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if (-not $consoleUser) { $consoleUser = $currentUser }
-
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】检测到终端运行身份 [$currentUser] 与当前桌面登录用户 [$consoleUser] 不一致！为防配置污染，请直接在 [$consoleUser] 桌面会话中执行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中执行。"
+    }
 }
 
 $console = Join-Path $PSScriptRoot "..\_shared\_console.ps1"
@@ -65,9 +38,7 @@ if (-not (Test-Path $console)) {
 # ==============================================================================
 # 2. 应用元数据与部署基准路径锁定 (Managed Baseline Paths)
 # ==============================================================================
-$AppId        = "mpv"
 $AppName      = "mpv 极简现代播放器"
-$ProcessName  = "mpv"
 $ScoopBucket  = "extras"
 $ScoopApp     = "mpv"
 
@@ -125,7 +96,7 @@ function Ensure-ScoopBucket {
         return
     }
 
-    Write-Host "▶ 正在添加 Scoop '$BucketName' bucket..." -ForegroundColor Cyan
+    Write-Host "↦ 正在添加 Scoop '$BucketName' bucket..." -ForegroundColor Cyan
     $global:LASTEXITCODE = $null
     if ($BucketRepo) {
         & scoop bucket add $BucketName $BucketRepo
@@ -365,14 +336,14 @@ if ($Action -eq "Uninstall") {
     }
     $isInstalled = ($null -ne $record) -and $hasExe
 
-    if (-not (& $console -Task ConfirmUninstall -AppName $AppName -UserDataList $HighValueUserData -Yes:$Yes)) {
+    if (-not (& $console -Task ConfirmUninstall -AppName $AppName -UserDataList @())) {
         return
     }
 
     Assert-AppStopped
 
     if ($isInstalled) {
-        Write-Host "`n▶ [清洁卸载] 正在调用 Scoop 退役 mpv 本体..." -ForegroundColor Yellow
+        Write-Host "`n↦ [清洁卸载] 正在调用 Scoop 退役 mpv 本体..." -ForegroundColor Yellow
         if (-not (Get-Command "scoop" -ErrorAction SilentlyContinue)) {
             throw "未检测到 scoop 命令，无法执行本体卸载；请先就绪 Scoop 环境。"
         }
@@ -389,12 +360,13 @@ if ($Action -eq "Uninstall") {
         if ($afterRecord -or $afterExe) {
             throw "Scoop 卸载命令已执行，但 mpv 安装记录或核心执行文件仍存在；请检查 Scoop 状态。"
         }
-        Write-Host "✔ mpv 本体已由 Scoop 安全卸载。" -ForegroundColor Green
+        Write-Host "✓ mpv 本体已由 Scoop 安全卸载。" -ForegroundColor Green
     } else {
-        Write-Host "`n○ 未检测到活动的 mpv Scoop 安装实例，跳过包管理器卸载。" -ForegroundColor Gray
+        Write-Host "`n∅ 未检测到活动的 mpv Scoop 安装实例，跳过包管理器卸载。" -ForegroundColor Gray
     }
 
-    # 终态核验后：定点清理声明的历史残留对象（快捷方式及历史自建关联）
+    # 终态核验后：定点清理声明的历史残留对象（快捷方式及历史自建关联，聚合真实错误）
+    $cleanupErrors = [System.Collections.Generic.List[string]]::new()
     @(
         "HKCU:\Software\Classes\io.mpv.file",
         "HKLM:\SOFTWARE\Classes\io.mpv.file",
@@ -402,15 +374,26 @@ if ($Action -eq "Uninstall") {
         "HKLM:\SOFTWARE\Classes\Applications\mpv.exe",
         "HKLM:\SOFTWARE\Clients\Media\mpv"
     ) | ForEach-Object {
-        if (Test-Path $_) { Remove-Item -Path $_ -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $_) {
+            try { Remove-Item -LiteralPath $_ -Recurse -Force -ErrorAction Stop }
+            catch { $cleanupErrors.Add("清理注册表项 [$_] 失败: $($_.Exception.Message)") }
+        }
     }
-    Remove-ItemProperty -Path "HKCU:\Software\RegisteredApplications" -Name "mpv" -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path "HKLM:\SOFTWARE\RegisteredApplications" -Name "mpv" -ErrorAction SilentlyContinue
+    foreach ($regAppPath in @("HKCU:\Software\RegisteredApplications", "HKLM:\SOFTWARE\RegisteredApplications")) {
+        if ((Test-Path -LiteralPath $regAppPath) -and ($null -ne (Get-ItemProperty -LiteralPath $regAppPath -Name "mpv" -ErrorAction SilentlyContinue))) {
+            try { Remove-ItemProperty -LiteralPath $regAppPath -Name "mpv" -Force -ErrorAction Stop }
+            catch { $cleanupErrors.Add("移除 RegisteredApplications [mpv] 失败: $($_.Exception.Message)") }
+        }
+    }
 
     $mediaExts = @(".mp4", ".mkv", ".avi", ".mov", ".flv", ".webm", ".wmv", ".mp3", ".flac", ".wav", ".m4a", ".aac")
     foreach ($ext in $mediaExts) {
-        Remove-ItemProperty -Path "HKCU:\Software\Classes\$ext\OpenWithProgids" -Name "io.mpv.file" -ErrorAction SilentlyContinue
-        Remove-ItemProperty -Path "HKLM:\SOFTWARE\Classes\$ext\OpenWithProgids" -Name "io.mpv.file" -ErrorAction SilentlyContinue
+        foreach ($openWithPath in @("HKCU:\Software\Classes\$ext\OpenWithProgids", "HKLM:\SOFTWARE\Classes\$ext\OpenWithProgids")) {
+            if ((Test-Path -LiteralPath $openWithPath) -and ($null -ne (Get-ItemProperty -LiteralPath $openWithPath -Name "io.mpv.file" -ErrorAction SilentlyContinue))) {
+                try { Remove-ItemProperty -LiteralPath $openWithPath -Name "io.mpv.file" -Force -ErrorAction Stop }
+                catch { $cleanupErrors.Add("移除 OpenWithProgids [$openWithPath\io.mpv.file] 失败: $($_.Exception.Message)") }
+            }
+        }
     }
 
     $mpvShortcuts = @(
@@ -419,20 +402,23 @@ if ($Action -eq "Uninstall") {
         (Join-Path ([Environment]::GetFolderPath("Desktop")) "mpv.lnk")
     )
     foreach ($sc in $mpvShortcuts) {
-        if (Test-Path $sc) { Remove-Item -Path $sc -Force -ErrorAction SilentlyContinue }
-    }
-
-    # 默认清洁卸载：受控配置与持久化目录随软件退役清理
-    if (Test-Path -LiteralPath $PersistDir) {
-        $persistItem = Get-Item -LiteralPath $PersistDir -Force -ErrorAction Stop
-        if ($persistItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "mpv persist 目录为重解析点，拒绝递归删除: $PersistDir"
+        if (Test-Path -LiteralPath $sc) {
+            try { Remove-Item -LiteralPath $sc -Force -ErrorAction Stop }
+            catch { $cleanupErrors.Add("清理快捷方式 [$sc] 失败: $($_.Exception.Message)") }
         }
-        Remove-Item -LiteralPath $PersistDir -Recurse -Force -ErrorAction Stop
-        Write-Host "   - [已清理] 声明的持久化配置与缓存数据: $PersistDir" -ForegroundColor Red
     }
 
-    Write-Host "`n✔ [清洁卸载完成] mpv 本体已退役，声明残留已审计清理。`n" -ForegroundColor Green
+    # 统一 L1 数据保护：保留持久化配置/脚本目录，核验后经 HumanHandoff 输出手动清除命令
+    if (Test-Path -LiteralPath $PersistDir) {
+        Write-Host "   - [数据安全保护] 保留持久化配置与脚本目录: $PersistDir" -ForegroundColor Green
+        Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData ("mpv 本体已卸载，持久化配置与脚本目录已保留。如需彻底清除，请手动执行：`nRemove-Item -LiteralPath '$PersistDir' -Recurse -Force")
+    }
+
+    if ($cleanupErrors.Count -gt 0) {
+        throw "mpv 本体已卸载，但声明残留清理存在 $($cleanupErrors.Count) 项失败：$($cleanupErrors -join '; ')"
+    }
+
+    Write-Host "`n✓ [清洁卸载完成] mpv 本体已退役，声明残留已审计清理。`n" -ForegroundColor Green
     return
 }
 
@@ -441,10 +427,16 @@ if ($Action -eq "Uninstall") {
 # ==============================================================================
 Write-Host "`n====================================================================" -ForegroundColor Cyan
 Write-Host "  应用生命周期管理与基线巡检: $AppName (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1} | 部署路径: {2}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查"), $InstallDir) -ForegroundColor DarkGray
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查 | 部署路径: {1}" -f $Action, $InstallDir) -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
-$isInstalled = Test-Path $AppExe
+$installRecord = Get-ScoopInstallRecord -CurrentDir $InstallDir
+$hasExe = Test-Path -LiteralPath $AppExe -PathType Leaf
+if (-not $installRecord -and $hasExe) {
+    throw "mpv 核心执行文件存在但 Scoop 安装记录缺失 (Conflict 状态)；请检查安装渠道与实例。"
+}
+$isBroken = ($null -ne $installRecord) -and (-not $hasExe)
+$isInstalled = ($null -ne $installRecord) -and $hasExe
 $confRaw = Read-MpvConfig $ConfigFile
 $isManagedBlockAligned = $confRaw -ceq (Get-MpvManagedConfigContent -existing $confRaw -Tag 'mpv-baseline' -NewContent $mpvBaseline)
 Write-Host '  配置检查范围: 本文件默认作用域的受控标量；不解析 include、Profile 应用、命令行或运行期覆盖。' -ForegroundColor DarkGray
@@ -454,7 +446,7 @@ $Specs = foreach ($spec in $ManagedSpecs) {
     $isMatch = $false
 
     if ($spec.Type -eq "Binary") {
-        $actualStr = if ($isInstalled) { "已安装于 Scoop 环境" } else { "未安装" }
+        $actualStr = if ($isInstalled) { "已安装于 Scoop 环境" } elseif ($isBroken) { "安装记录存在但执行文件缺失 (待修复)" } else { "未安装" }
         $isMatch = $isInstalled
     } elseif ($spec.Type -eq 'ManagedBlock') {
         $actualStr = if ($isManagedBlockAligned) { '末尾唯一 [default] 托管块' } else { '托管块缺失、位置或内容偏离' }
@@ -478,7 +470,7 @@ $Specs = foreach ($spec in $ManagedSpecs) {
 }
 
 # 委派 _console.ps1 渲染差异矩阵
-& $console -Task RenderDiff -Specs $Specs -Yes:$Yes
+& $console -Task RenderDiff -Specs $Specs
 
 # ==============================================================================
 # 5. 阶段 2: 审查门禁与并发安全 (Gate)
@@ -489,15 +481,15 @@ $diffs = @($Specs | Where-Object { -not $_.IsMatch })
 
 if ($Action -eq "Check") {
     if ($diffs.Count -eq 0) {
-        Write-Host "✔ [状态合规] 所有受控属性均与工程基线完全一致，无需调整。`n" -ForegroundColor Green
+        Write-Host "✓ [状态合规] 所有受控属性均与工程基线完全一致，无需调整。`n" -ForegroundColor Green
     } else {
-        Write-Host ("▲ 共发现 {0} 项基线偏离。执行默认模式 (-Action Sync) 即可自动对齐。`n" -f $diffs.Count) -ForegroundColor Yellow
+        Write-Host ("◊ 共发现 {0} 项基线偏离。执行默认模式 (-Action Sync) 即可自动对齐。`n" -f $diffs.Count) -ForegroundColor Yellow
     }
     return
 }
 
 if ($diffs.Count -eq 0 -and $isInstalled) {
-    Write-Host "✔ [状态合规] 所有受控属性均已符合工程基线，无需执行写入变更。`n" -ForegroundColor Green
+    Write-Host "✓ [状态合规] 所有受控属性均已符合工程基线，无需执行写入变更。`n" -ForegroundColor Green
     return
 }
 
@@ -505,7 +497,7 @@ if ($diffs.Count -eq 0 -and $isInstalled) {
 Assert-AppStopped
 
 # 5.3 门禁授权放行
-if (-not (& $console -Task ConfirmGate -Specs $diffs -Action $Action -Yes:$Yes -AppName $AppName)) {
+if (-not (& $console -Task ConfirmGate -Specs $diffs -Action $Action -AppName $AppName)) {
     return
 }
 
@@ -548,15 +540,15 @@ if ($needBinaryDeploy) {
 
 # 6.2 注入 mpv.conf 体验基线偏好
 Assert-AppStopped
-Write-Host "▶ 正在对齐 mpv.conf 画质与体验基线..." -ForegroundColor Cyan
+Write-Host "↦ 正在对齐 mpv.conf 画质与体验基线..." -ForegroundColor Cyan
 Update-ManagedConfigFile -FilePath $ConfigFile -Tag "mpv-baseline" -NewContent $mpvBaseline -Specs $ManagedSpecs
-Write-Host "✔ mpv.conf 默认作用域的受控标量已写入并复验: $ConfigFile" -ForegroundColor Green
+Write-Host "✓ mpv.conf 默认作用域的受控标量已写入并复验: $ConfigFile" -ForegroundColor Green
 
 # ==============================================================================
 # 7. 阶段 4: 尾部简报与动态真待办 (Report)
 # ==============================================================================
 Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host "  ✔ [$AppName] 基线与配置管理完成！" -ForegroundColor Green
+Write-Host "  ✓ [$AppName] 基线与配置管理完成！" -ForegroundColor Green
 Write-Host "====================================================================" -ForegroundColor Green
 Write-Host "   - 默认渲染配置: gpu-next 与 auto-safe 受控值检查通过；实际渲染与其他配置来源待验证" -ForegroundColor Gray
 Write-Host "   - 字体与字幕默认配置: Microsoft YaHei 与智能同名模糊匹配" -ForegroundColor Gray

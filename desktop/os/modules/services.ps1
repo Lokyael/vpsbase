@@ -2,41 +2,16 @@
 <#
 .SYNOPSIS
     边缘后台服务裁剪基线
-
 .DESCRIPTION
-    Windows 11 操作系统边缘服务裁剪与 Xbox 生态管理模块。
-    1. 专为 PowerShell 7+ (pwsh) 编写，遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)。
-    2. 彻底剥离 Xbox 生态、GameDVR 录屏常驻与后台联机服务（XblAuthManager, XblGameSave 等），阻断 AppCapture 与 GameBar DCOM 超时唤醒。
-    3. 禁用跨设备流转连接平台 (CDPSvc)、手机服务 (PhoneSvc) 与离线地图代理 (MapsBroker)。
-    4. 停用程序兼容性助手服务 (PcaSvc) 与触摸键盘手写面板服务 (TabletInputService)。
-    5. 禁用 AMD 显卡控制台开机常驻与后台服务 (针对 APU/笔记本轻量化)。
-    6. 停用 Nahimic 音效伴生驱动注入服务 (NahimicService)，消除 audiodg.exe 持续异常高负荷与应用冷启动迟滞。
-
+    收敛 GameDVR/AppCapture、Xbox 后台组件、跨设备/手机连接、离线地图、兼容性助手、触摸键盘及 AMD 显卡常驻服务为禁用终态。
 .PARAMETER Action
-    操作模式:
-    - Sync  : 增量收敛加固 (默认，仅修复实机偏离项，保持合规项不动)
-    - Check : 状态体检巡检 (只读诊断受控属性对比，零写入安全退出)
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行单向收敛。
-
-.EXAMPLE
-    # 只读体检巡检
-    pwsh -File .\desktop\os\modules\services.ps1 -Action Check
-
-    # 交互式检查与加固
-    pwsh -File .\desktop\os\modules\services.ps1
-
-    # 无交互一键全量对齐
-    pwsh -File .\desktop\os\modules\services.ps1 -Yes
+    操作模式：Sync（默认）、Check（只读）。
 #>
 
 [CmdletBinding()]
 param(
     [ValidateSet("Sync", "Check")]
-    [string]$Action = "Sync",
-
-    [switch]$Yes
+    [string]$Action = "Sync"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,20 +19,18 @@ $ErrorActionPreference = "Stop"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】此脚本针对 PowerShell 7 (pwsh) 现代运行时深度定制，严禁在 Windows PowerShell 5.1 下执行！"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
     throw "【权限错误】此脚本必须以管理员身份运行！请右键 pwsh 选择 [以管理员身份运行] 后重新执行。"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$consoleUser] 不一致！为防配置污染，请直接在桌面登录用户会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 # ==============================================================================
@@ -109,6 +82,14 @@ function Get-RegVal {
 function Test-RegDword {
     param([string]$Path, [string]$Name, [int]$ExpectedValue)
     return (Get-RegVal $Path $Name) -eq "$ExpectedValue" -and (Get-RegKind $Path $Name) -eq 'DWord'
+}
+
+function Format-RegDwordActual {
+    param([string]$Path, [string]$Name, [int]$ExpectedValue)
+    $val = Get-RegVal $Path $Name
+    $kind = Get-RegKind $Path $Name
+    if ($val -eq "$ExpectedValue" -and $kind -ne 'DWord') { return "$val ($kind)" }
+    return $val
 }
 
 function Get-ServiceDisableState {
@@ -165,8 +146,8 @@ $Rules = @(
         Purpose = "关闭当前用户会话的游戏后台自动录像常驻，降低显存占用与显卡硬件编码器静默开销"
         Impact  = "Win+Alt+R 快捷键将无法调起 Windows 自带录屏（推荐使用 OBS 或显卡原生驱动录制）"
         Check   = {
-            $val = Get-RegVal "HKCU:\System\GameConfigStore" "GameDVR_Enabled"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKCU:\System\GameConfigStore"
+            return @{ Actual = (Format-RegDwordActual $key "GameDVR_Enabled" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "GameDVR_Enabled" 0) }
         }
         Apply   = {
             Set-RegDword "HKCU:\System\GameConfigStore" "GameDVR_Enabled" 0
@@ -178,8 +159,8 @@ $Rules = @(
         Purpose = "从系统全局策略阻断 Windows 游戏录像引擎，避免游戏时自动唤醒后台录屏"
         Impact  = "全机所有用户均无法使用 Xbox Game Bar 自带的游戏后台循环回放录制功能"
         Check   = {
-            $val = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR" "AllowGameDVR"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR"
+            return @{ Actual = (Format-RegDwordActual $key "AllowGameDVR" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "AllowGameDVR" 0) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR" "AllowGameDVR" 0
@@ -191,9 +172,11 @@ $Rules = @(
         Purpose = "阻断系统级游戏捕获与 GameBar 状态存在 (PresenceWriter) 服务的后台 DCOM 唤起，消除应用启动时的 DCOM 注册超时死等"
         Impact  = "系统彻底停止游戏活动探测与自动游戏录制捕获组件的后台唤醒"
         Check   = {
-            $hklm = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR" "AppCaptureEnabled"
-            $hkcu = Get-RegVal "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR" "AppCaptureEnabled"
-            $isPass = ($hklm -eq "0" -and $hkcu -eq "0")
+            $hklmKey = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR"
+            $hkcuKey = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR"
+            $hklm = Format-RegDwordActual $hklmKey "AppCaptureEnabled" 0
+            $hkcu = Format-RegDwordActual $hkcuKey "AppCaptureEnabled" 0
+            $isPass = ((Test-RegDword $hklmKey "AppCaptureEnabled" 0) -and (Test-RegDword $hkcuKey "AppCaptureEnabled" 0))
             return @{
                 Actual      = "HKLM=$hklm, HKCU=$hkcu"
                 Expected    = "HKLM=0, HKCU=0"
@@ -304,8 +287,8 @@ $Rules = @(
     [PSCustomObject]@{
         Id      = "service-disable-tabletinputservice"
         Name    = "触摸键盘与手写面板服务 (TabletInputService)"
-        Purpose = "非触屏设备停用触摸键盘与手写面板后台服务，释放系统句柄"
-        Impact  = "在二合一平板模式或触控屏设备上，点击输入框将不会自动弹出屏幕虚拟触摸软键盘（带物理键盘设备完全无影响）"
+        Purpose = "面向无触屏基线主机无条件停用触摸键盘与手写面板后台服务，释放系统句柄"
+        Impact  = "不自动探测触控硬件；若在触屏、二合一或手写板设备上执行，触摸软键盘与手写面板将无法自动弹出（不适用触控场景）"
         Check   = {
             Get-ServiceDisableState -Name TabletInputService
         }
@@ -326,7 +309,7 @@ $Rules = @(
             $appxClean = $true
             $installedPkgs = @()
             try {
-                $installedPkgs = @(Get-ChildItem -Path $repo -ErrorAction Stop | Where-Object { $_.PSChildName -like "*AMDRadeonSoftware*" })
+                $installedPkgs = @(Get-ChildItem -Path $repo -ErrorAction Stop | Where-Object { $_.PSChildName -cmatch '^AdvancedMicroDevicesInc-2\.AMDRadeonSoftware_.+_0a9344xs7nr4m$' })
             } catch {
                 if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }
             }
@@ -334,13 +317,7 @@ $Rules = @(
                 foreach ($pkg in $installedPkgs) {
                     $familyName = if ($pkg.PSChildName -match '^([^_]+)_.+_([^_]+)$') { "$($Matches[1])_$($Matches[2])" } else { $pkg.PSChildName }
                     $taskPath = Join-Path (Join-Path $base $familyName) "launcherrsxruntimeTask"
-                    try {
-                        $item = Get-ItemProperty -Path $taskPath -Name "State" -ErrorAction Stop
-                        if ($null -eq $item -or $item.State -ne 1) { $appxClean = $false; break }
-                    } catch {
-                        if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $appxClean = $false; break }
-                        throw
-                    }
+                    if (-not (Test-RegDword $taskPath "State" 1)) { $appxClean = $false }
                 }
             }
             $s1 = Get-ServiceDisableState -Name 'AMD Crash Defender Service'
@@ -360,7 +337,7 @@ $Rules = @(
             $base = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData"
             $installedPkgs = @()
             try {
-                $installedPkgs = @(Get-ChildItem -Path $repo -ErrorAction Stop | Where-Object { $_.PSChildName -like "*AMDRadeonSoftware*" })
+                $installedPkgs = @(Get-ChildItem -Path $repo -ErrorAction Stop | Where-Object { $_.PSChildName -cmatch '^AdvancedMicroDevicesInc-2\.AMDRadeonSoftware_.+_0a9344xs7nr4m$' })
             } catch {
                 if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }
             }
@@ -396,7 +373,7 @@ $Rules = @(
 # 阶段 1: Plan & Diff
 Write-Host "`n====================================================================" -ForegroundColor Cyan
 Write-Host "  边缘后台服务裁剪巡检 (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查")) -ForegroundColor DarkGray
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查" -f $Action) -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 $AuditBoard = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -422,11 +399,11 @@ foreach ($rule in $Rules) {
     $expectedStr = "$($res.Expected)"
 
     $AuditBoard.Add([PSCustomObject]@{
-        状态     = if ($isPass) { " ✔" } else { " ▲" }
+        状态     = if ($isPass) { " ✓" } else { " ◊" }
         规则     = $rule.Name
         实机     = $actualStr
         基线     = $expectedStr
-        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✔ 合规" } else { "✘ 偏离" }
+        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✓ 合规" } else { "✗ 偏离" }
     })
 
     if (-not $isPass -and -not $res.IsUnknown) {
@@ -438,7 +415,7 @@ foreach ($rule in $Rules) {
     }
 }
 
-Write-Host "`n▶ [巡检看板] 边缘服务原子受控属性审计清单:" -ForegroundColor Cyan
+Write-Host "`n↦ [巡检看板] 边缘服务原子受控属性审计清单:" -ForegroundColor Cyan
 $AuditBoard | Select-Object 状态, 规则, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
 
 if ($probeErrors.Count -gt 0) {
@@ -447,44 +424,42 @@ if ($probeErrors.Count -gt 0) {
 
 $driftCount = $PendingItems.Count
 if ($driftCount -eq 0) {
-    Write-Host "✔ [状态合规] 边缘后台服务受控属性全部合规，无需调整。`n" -ForegroundColor Green
+    Write-Host "✓ [状态合规] 边缘后台服务受控属性全部合规，无需调整。`n" -ForegroundColor Green
     return
 }
 
-Write-Host ("▲ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
+Write-Host ("◊ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
 
 if ($Action -eq "Check") {
-    Write-Host "○ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
+    Write-Host "∅ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
     return
 }
 
 # 阶段 2: Gate (Shift-Left: 目的与影响结构化直出)
-if (-not $Yes) {
-    Write-Host "`n▶ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
-    Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
-    $idx = 1
-    foreach ($p in $PendingItems) {
-        Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
-        Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
-        Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
-        Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
-        $idx++
-    }
+Write-Host "`n↦ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
+Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
+$idx = 1
+foreach ($p in $PendingItems) {
+    Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
+    Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
+    Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
+    Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
+    $idx++
+}
 
-    $gateInput = (Read-Host "`n确认对齐上述 $driftCount 项服务基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
-    if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
-    if ($gateInput -match '^[Qq]$') {
-        Write-Host "[-] 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
-        return
-    }
-    if ($gateInput -match '^[Nn]') {
-        Write-Host "[-] 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
-        return
-    }
+$gateInput = (Read-Host "`n确认对齐上述 $driftCount 项服务基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
+if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
+if ($gateInput -match '^[Qq]$') {
+    Write-Host "∅ 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
+    return
+}
+if ($gateInput -match '^[Nn]') {
+    Write-Host "∅ 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
+    return
 }
 
 # 阶段 3: Apply
-Write-Host "`n▶ 正在单向对齐边缘服务基线..." -ForegroundColor Cyan
+Write-Host "`n↦ 正在单向对齐边缘服务基线..." -ForegroundColor Cyan
 $appliedCount = 0
 $applyErrors = [System.Collections.Generic.List[string]]::new()
 
@@ -507,6 +482,6 @@ if ($applyErrors.Count -gt 0) {
 
 # 阶段 4: Report
 Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host ("  ✔ [服务加固完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
+Write-Host ("  ✓ [服务加固完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
 Write-Host "====================================================================`n" -ForegroundColor Green
 return

@@ -19,15 +19,20 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help) show_help; exit 0 ;;
-        *) printf '✘ 未知参数: %s\n' "$1" >&2; exit 1 ;;
+        *) printf '✗ 未知参数: %s\n' "$1" >&2; exit 1 ;;
     esac
 done
+
+if ! { : < /dev/tty; } 2>/dev/null; then
+    printf '✗ 需要交互式终端 (/dev/tty)，未执行依赖安装或配置修改\n' >&2
+    exit 1
+fi
 
 # 阶段一：依赖就绪
 IS_WINDOWS=0
 if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* || -n "${WINDIR:-}" ]]; then
     IS_WINDOWS=1
-    command -v scoop >/dev/null 2>&1 || { printf '✘ 请先就绪 Scoop\n' >&2; exit 1; }
+    command -v scoop >/dev/null 2>&1 || { printf '✗ 请先就绪 Scoop\n' >&2; exit 1; }
     for entry in git:git node:nodejs-lts pi:pi-coding-agent rg:ripgrep fd:fd; do
         if ! command -v "${entry%%:*}" >/dev/null 2>&1; then
             scoop install "${entry#*:}"
@@ -43,9 +48,9 @@ else
     fi
 fi
 for tool in node pi rg fd; do
-    command -v "$tool" >/dev/null 2>&1 || { printf '✘ 缺少依赖: %s\n' "$tool" >&2; exit 1; }
+    command -v "$tool" >/dev/null 2>&1 || { printf '✗ 缺少依赖: %s\n' "$tool" >&2; exit 1; }
 done
-node -e 'const [a,b]=process.versions.node.split(".").map(Number); if(a<22 || (a===22 && b<19)) { console.error("✘ 需要 Node.js 22.19 或更新版本"); process.exit(1); }'
+node -e 'const [a,b]=process.versions.node.split(".").map(Number); if(a<22 || (a===22 && b<19)) { console.error("✗ 需要 Node.js 22.19 或更新版本"); process.exit(1); }'
 
 BASH_PATH="$BASH"
 if [ "$IS_WINDOWS" -eq 1 ]; then
@@ -96,7 +101,7 @@ export function readConfig(configDir, name, fallback) {
 
 export function validateSettings(settings) {
   for (const key of ["defaultProvider", "shellPath"]) {
-    check(settings[key] === undefined || typeof settings[key] === "string", `settings.json ${key} 必须为字符串`);
+    check(settings[key] === undefined || (typeof settings[key] === "string" && settings[key].trim().length > 0), `settings.json ${key} 必须为非空字符串`);
   }
   for (const key of ["compaction", "terminal", "markdown"]) {
     check(settings[key] === undefined || isObject(settings[key]), `settings.json ${key} 必须为对象`);
@@ -334,6 +339,7 @@ async function probeRequest(fetchImpl, baseUrl, key, payload) {
   try {
     const response = await fetchImpl(`${baseUrl}/responses`, {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
       body: JSON.stringify(payload), signal: controller.signal
     });
@@ -384,10 +390,10 @@ export function functionCall(parsed) {
     }
   }
   for (const call of calls.values()) {
-    if (!call.done || typeof call.call_id !== "string" || !call.call_id || typeof call.name !== "string" || !call.name || typeof call.arguments !== "string") continue;
+    if (!call.done || typeof call.call_id !== "string" || !call.call_id || call.name !== "responses_probe_tool" || typeof call.arguments !== "string") continue;
     try {
       const argumentsValue = JSON.parse(call.arguments);
-      if (!isObject(argumentsValue)) continue;
+      if (!isObject(argumentsValue) || typeof argumentsValue.value !== "string") continue;
     } catch { continue; }
     const { done, ...complete } = call;
     return complete;
@@ -437,11 +443,12 @@ export async function runProbe(baseUrl, model, key, fetchImpl = globalThis.fetch
   return { status: "supported", tools, compat };
 }
 
-function writeConfigs(configDir, entries, log) {
+function writeConfigs(configDir, entries, log, onApplying = () => {}) {
   const changed = entries.filter(e => e.text !== e.content);
-  if (!changed.length) { log("○ 配置内容无变化"); return; }
+  if (!changed.length) { log("∅ 配置内容无变化"); return; }
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   const pending = [], applied = [];
+  onApplying();
   try {
     // 先写全部候选，再逐文件替换。
     for (const entry of changed) {
@@ -456,18 +463,18 @@ function writeConfigs(configDir, entries, log) {
     }
   } catch (error) {
     const remaining = changed.map(e => e.name).filter(name => !applied.includes(name));
-    console.error(`✘ 写入未完成；已替换: ${applied.join(", ") || "无"}；未替换: ${remaining.join(", ")}`);
+    console.error(`✗ 写入未完成；已替换: ${applied.join(", ") || "无"}；未替换: ${remaining.join(", ")}`);
     throw error;
   } finally {
     for (const entry of pending) {
       try { fs.unlinkSync(entry.temp); }
-      catch (error) { if (error.code !== "ENOENT") console.error(`✘ 无法清理候选文件 ${entry.temp}: ${error.message}`); }
+      catch (error) { if (error.code !== "ENOENT") console.error(`✗ 无法清理候选文件 ${entry.temp}: ${error.message}`); }
     }
   }
 }
 
 function reportSettingsPolicy(log) {
-  log("○ settings.json 个人偏好覆盖（脚本重复运行会重新应用；不采用此偏好可按下列原生值手动改回）:");
+  log("∘ settings.json 个人偏好覆盖（脚本重复运行会重新应用；不采用此偏好可按下列原生值手动改回）:");
   log("  - defaultThinkingLevel: high ← 原生 medium；更偏向充分推理，增加耗时与用量");
   log("  - quietStartup: true ← 原生 false；隐藏启动头部和资源加载信息");
   log("  - enableInstallTelemetry: false ← 原生 true；关闭安装／更新遥测及 Provider 归因");
@@ -480,8 +487,9 @@ function reportSettingsPolicy(log) {
 
 export function createPrompter(input = process.stdin, output = process.stdout) {
   let muted = false;
+  const isTty = Boolean(input.isTTY);
   const proxy = new Writable({ write(chunk, encoding, callback) { if (!muted) output.write(chunk, encoding); callback(); } });
-  const rl = createInterface({ input, output: proxy, terminal: Boolean(input.isTTY) });
+  const rl = createInterface({ input, output: proxy, terminal: isTty });
   const lines = [], waiters = [];
   let closed = false;
   rl.on("line", line => (waiters.length ? waiters.shift().resolve(line) : lines.push(line)));
@@ -501,6 +509,9 @@ export function createPrompter(input = process.stdin, output = process.stdout) {
       return nextLine();
     },
     async askSecret(prompt) {
+      if (isTty && lines.length > 0) {
+        throw new Error("检测到在输入 API Key 前存在已回显的预输入行，请逐行输入以免凭据明文回显");
+      }
       output.write(prompt);
       muted = true;
       rl.setPrompt("");
@@ -512,12 +523,23 @@ export function createPrompter(input = process.stdin, output = process.stdout) {
   };
 }
 
-function normalizeUrl(raw) {
+function isLoopbackHost(hostname) {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "::1" || h === "[::1]" || h === "127.0.0.1" || h.startsWith("127.");
+}
+
+export function normalizeUrl(raw) {
   const trimmed = raw.trim();
   check(trimmed && isSingleLine(trimmed), "Base URL 必须为非空单行");
-  const candidate = (/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`).replace(/\/+$/, "");
-  try { return new URL(candidate).href.replace(/\/+$/, ""); }
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  const candidate = (hasScheme ? trimmed : `https://${trimmed}`).replace(/\/+$/, "");
+  let parsed;
+  try { parsed = new URL(candidate); }
   catch { throw new Error("Base URL 格式无效"); }
+  check(parsed.protocol === "https:" || parsed.protocol === "http:", "Base URL 仅支持 http:// 或 https://");
+  check(!parsed.username && !parsed.password, "Base URL 不得包含内嵌凭据");
+  check(!parsed.search && !parsed.hash, "Base URL 不得包含查询参数或片段");
+  return parsed.href.replace(/\/+$/, "");
 }
 
 async function fetchJson(fetchImpl, url, init, timeoutMs, label) {
@@ -548,23 +570,23 @@ async function resolveGptDecisions(gptIds, baseUrl, key, { prompter, fetchImpl, 
       if (raw === "a") { choice = batchMode = ""; break; }
       if (raw === "na") { choice = batchMode = "n"; break; }
       if (raw === "ya") { choice = batchMode = "y"; break; }
-      errorLog("✘ 请输入回车、n、y、a、na 或 ya");
+      errorLog("✗ 请输入回车、n、y、a、na 或 ya");
     }
     if (choice === "n") {
       decisions[modelId] = { api: "openai-completions" };
-      log(`○ ${modelId}: Chat Completions（用户确认）`);
+      log(`∘ ${modelId}: Chat Completions（用户确认）`);
     } else if (choice === "y") {
       decisions[modelId] = { api: "openai-responses" };
-      log(`○ ${modelId}: Responses API（用户确认）`);
+      log(`∘ ${modelId}: Responses API（用户确认）`);
     } else {
-      log(`▶ 正在探测 ${modelId} 的 Responses API（探测请求临时限制 max_output_tokens=${PROBE_MAX_OUTPUT_TOKENS}；该额度包含推理与可见输出）...`);
+      log(`↦ 正在探测 ${modelId} 的 Responses API（探测请求临时限制 max_output_tokens=${PROBE_MAX_OUTPUT_TOKENS}；该额度包含推理与可见输出）...`);
       const result = await runProbe(baseUrl, modelId, key, fetchImpl).catch(err => ({ status: "server-unknown", error: err.message }));
       if (result.status === "endpoint-unsupported" || result.status === "model-unsupported") {
         decisions[modelId] = { api: "openai-completions" };
-        log(`○ ${modelId}: Responses API 明确不支持，使用 Chat Completions`);
+        log(`∘ ${modelId}: Responses API 明确不支持，使用 Chat Completions`);
       } else if (result.status === "supported") {
         decisions[modelId] = { api: "openai-responses", compat: result.compat || {} };
-        log(`✔ ${modelId}: Responses API 可用${result.tools === "supported" ? "，工具调用通过" : "，工具调用能力不足或未知"}`);
+        log(`✓ ${modelId}: Responses API 可用${result.tools === "supported" ? "，工具调用通过" : "，工具调用能力不足或未知"}`);
       } else {
         throw new Error(`${modelId} 的 Responses API 能力未知（${result.status}），未修改配置`);
       }
@@ -603,22 +625,44 @@ export async function runFlow({
     const rawUrl = await prompter.ask(`Base URL [当前: ${oldProvider.baseUrl || "未配置"}]: `);
     const targetUrl = normalizeUrl(rawUrl || oldProvider.baseUrl || "");
 
-    const rawKey = await prompter.askSecret(`API Key [当前: ${oldKey ? "已配置" : "未配置"}，回车保留]: `);
-    const targetKey = rawKey || oldKey;
+    const parsedTarget = new URL(targetUrl);
+    let originChanged = false;
+    if (oldKey && oldProvider.baseUrl) {
+      let oldOrigin = null;
+      try { oldOrigin = new URL(normalizeUrl(oldProvider.baseUrl)).origin; }
+      catch { oldOrigin = null; }
+      originChanged = oldOrigin !== parsedTarget.origin;
+    }
+    if (originChanged) {
+      log("◊ 检测到 Base URL 源站变更，不自动复用原有 API Key，请显式输入目标端点凭据");
+    }
+
+    const keyPrompt = originChanged
+      ? "API Key [源站已变更，须重新输入]: "
+      : `API Key [当前: ${oldKey ? "已配置" : "未配置"}，回车保留]: `;
+    const rawKey = await prompter.askSecret(keyPrompt);
+    if (originChanged && !rawKey) {
+      throw new Error("Base URL 源站已变更，必须显式输入新的 API Key；若需改用无密钥端点，请先移除 auth.json 中对应凭据");
+    }
+    const targetKey = originChanged ? rawKey : (rawKey || oldKey);
     check(isSingleLine(targetKey) && !targetKey.startsWith("!"), "需要单行字面量 API Key");
 
-    log(`▶ 正在探测端点模型 (${providerId})...`);
+    if (parsedTarget.protocol === "http:" && targetKey && !isLoopbackHost(parsedTarget.hostname)) {
+      log("◊ 注意：当前 Base URL 使用明文 http:// 且携带 API Key，凭据将以明文传输");
+    }
+
+    log(`↦ 正在探测端点模型 (${providerId})...`);
     const remote = await fetchJson(
       fetchImpl,
       `${targetUrl}/models`,
-      { headers: targetKey ? { authorization: `Bearer ${targetKey}` } : {} },
+      { redirect: "error", headers: targetKey ? { authorization: `Bearer ${targetKey}` } : {} },
       6000,
       "模型列表"
     );
     const ids = discoverModels(remote);
     const decisions = await resolveGptDecisions(ids.filter(id => id.startsWith("gpt-")), targetUrl, targetKey, { prompter, fetchImpl, log, errorLog });
 
-    log("▶ 正在获取 models.dev 参数库...");
+    log("↦ 正在获取 models.dev 参数库...");
     const db = await fetchJson(fetchImpl, modelsDevUrl, {}, 12000, "models.dev 参数库");
 
     const { models, unmatched } = makeModels(ids, db, decisions);
@@ -628,14 +672,13 @@ export async function runFlow({
 
     const entries = [["models.json", cfg.models], ...(targetKey ? [["auth.json", cfg.auth]] : []), ["settings.json", cfg.settings]]
       .map(([name, file]) => ({ name, text: file.text, content: JSON.stringify(file.value, null, 2) + "\n" }));
-    applying = true;
-    writeConfigs(configDir, entries, log);
+    writeConfigs(configDir, entries, log, () => { applying = true; });
     reportSettingsPolicy(log);
-    log(`✔ 配置生成完成: ${models.length} 个模型；非 gpt- 使用 openai-completions，已确认的 gpt- 模型优先使用 openai-responses`);
-    if (unmatched) log(`○ ${unmatched} 个模型未匹配 models.dev，未填规格，由 Pi 使用默认值`);
-    log("○ models.dev 为目录参考规格与价格，不代表网关实际限制或账单；默认模型由 Pi 管理");
+    log(`✓ 配置生成完成: ${models.length} 个模型；非 gpt- 使用 openai-completions，已确认的 gpt- 模型优先使用 openai-responses`);
+    if (unmatched) log(`∅ ${unmatched} 个模型未匹配 models.dev，未填规格，由 Pi 使用默认值`);
+    log("∘ models.dev 为目录参考规格与价格，不代表网关实际限制或账单；默认模型由 Pi 管理");
   } catch (error) {
-    errorLog(`✘ ${error.message}`);
+    errorLog(`✗ ${error.message}`);
     if (!applying) errorLog("未修改 models.json、auth.json、settings.json");
     throw error;
   } finally {

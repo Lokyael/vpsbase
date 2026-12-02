@@ -11,8 +11,9 @@
 ```bash
 script=$(mktemp "${TMPDIR:-/tmp}/podman-init.XXXXXX")
 trap 'rm -f -- "$script"' EXIT
-curl -fL --progress-bar https://raw.githubusercontent.com/Lokyael/vpsbase/main/server/net/podman/podman-init.sh -o "$script"
-bash "$script"
+curl -fL --progress-bar https://raw.githubusercontent.com/Lokyael/vpsbase/main/server/net/podman/podman-init.sh -o "$script" &&
+  [[ -s "$script" ]] &&
+  bash "$script"
 ```
 
 ### 2. 启用开机恢复 `[ctrsvc Shell]`
@@ -22,8 +23,9 @@ bash "$script"
 ```bash
 script=$(mktemp "${TMPDIR:-/tmp}/podman-autostart.XXXXXX")
 trap 'rm -f -- "$script"' EXIT
-curl -fL --progress-bar https://raw.githubusercontent.com/Lokyael/vpsbase/main/server/net/podman/podman-autostart.sh -o "$script"
-bash "$script"
+curl -fL --progress-bar https://raw.githubusercontent.com/Lokyael/vpsbase/main/server/net/podman/podman-autostart.sh -o "$script" &&
+  [[ -s "$script" ]] &&
+  bash "$script"
 ```
 
 ## 进入业务管理 Shell
@@ -39,7 +41,7 @@ ctrsvc-shell
 Rootless 容器使用默认 `journald` 日志驱动时，在业务 Shell 的 `podman logs` 可能为空；按两步查询：
 
 ```bash
-# 1. [ctrsvc Shell] 获取目标容器完整 ID（如 nginx / vaultwarden）
+# 1. [ctrsvc Shell] 获取目标容器完整 ID（如 [HERE_CONTAINER]）
 podman container inspect [HERE_CONTAINER] | jq -er '.[0].Id'
 
 # 2. [运维用户] 查看该容器标准输出与错误日志

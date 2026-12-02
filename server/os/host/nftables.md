@@ -17,7 +17,7 @@ sudo nft add element inet filter ssh_dynamic_ban { [HERE_IP] }
 sudo nft delete element inet filter ssh_dynamic_ban { [HERE_IP] }
 ```
 
-修改 `/etc/nftables.conf` 或 `/etc/nftables.d/*.conf` 后，先预检通过再完整加载：
+新增、调整或删除 `/etc/nftables.d/*.conf` 业务片段后，先预检通过再完整加载（`/etc/nftables.conf` 由底座初始化脚本唯一生成，日常仅作核验与恢复检查，勿直接手改）：
 
 ```bash
 sudo nft -c -f /etc/nftables.conf && sudo nft -f /etc/nftables.conf

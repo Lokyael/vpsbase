@@ -1,54 +1,19 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 <#
 .SYNOPSIS
     小狼毫输入法 (Weasel / Rime)
-
 .DESCRIPTION
-    小狼毫输入法 (Weasel / Rime) 自动化纯净安装、雾凇拼音词库打底与现代体验配置脚本。
-    1. 专为 PowerShell 7+ (pwsh) 编写，充分运用现代 pwsh 语法糖、强类型安全与原生无 BOM UTF-8 输出。
-    2. 严格遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)：对二进制安装本体、实际用户目录、雾凇词库及 YAML 补丁全流程先检后配，避免重复下载与脏覆写。
-    3. 纯拼音方案隔离：方案限定为 rime_ice 纯全拼，排除双拼、五笔、形码与字根方案，避免按键哈希碰撞与词库冲突。
-    4. Control 键接管中英切换：Shift 设为 noop 避免误触，由 Control 键控制中英状态流转。
-    5. 现代 GUI 视觉：启用 DirectWrite 矢量抗锯齿排版、横向 5 候选词与 Win11 原生深浅色亚克力磨砂视觉。
-    6. 只纳管 Weasel 实际用户目录：读取 HKCU\Software\Rime\Weasel 的 REG_SZ RimeUserDir，未设置时使用 %APPDATA%\Rime；不修改目录设置、不迁移数据或管理目录链接。
-    7. 自治管理中文显示语言与输入法 (WinUserLanguageList)：原子化安装 zh-CN 语言包（排除无关 FOD）并设为首选显示语言，将小狼毫 TIP 激活为中文唯一输入法，彻底杜绝系统自带微软拼音的激活与暴露；卸载时注销输入法，绝不主动引入系统自带输入法。
-
+    核验 SHA-256 摘要与 PE 后静默部署小狼毫核心，拉取雾凇拼音词库与声明式 YAML 补丁并编译校验 build 产物；
+    自治安装 zh-CN 语言包（排除无关 FOD），移除微软拼音并将小狼毫设为首选中文输入法（仅读写原生 RimeUserDir，不改址不建链）。
+    Check 只读；Sync 与 Uninstall 运行中阻断不强杀；卸载保留用户词库与 HKCU 配置并经 HumanHandoff 输出手动清理命令。
 .PARAMETER Action
-    指定生命周期操作模式，可选值:
-    - Sync      : 增量对齐受控基线 (默认，缺失则装、偏离则修)
-    - Check     : 只查不改体检巡检 (只读比对受控属性 Diff)
-    - Uninstall : 清洁卸载、注销系统 TSF 组件并移除本体 (默认保留用户词库)
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行流水线。
-
+    操作模式：Sync（默认）、Check、Uninstall。
 .PARAMETER Force
-    配合 Sync 使用，强制重新拉取安装包解包覆盖安装小狼毫本体并回正基线配置。
-
-.PARAMETER Purge
-    配合 Uninstall 使用，删除实际用户目录内的词库与配置；目录本身为链接时拒绝删除或解绑，交由用户处理。
-
+    配合 Sync 强制重新部署小狼毫本体并回正配置。
 .PARAMETER InstallDir
-    小狼毫二进制本体安装目录，默认为受控基线 D:\prog\Rime。
-
+    安装根目录（默认 D:\prog\Rime，拒绝根目录、相对路径、UNC 与重解析点）。
 .PARAMETER InstallerPath
-    可选，小狼毫本地离线安装包路径（如 weasel-0.17.4.0-installer.exe）。指定后优先使用离线包，免除网络下载。
-
-.EXAMPLE
-    # 只查不改体检巡检
-    pwsh -File .\desktop\apps\rime\rime.ps1 -Action Check
-
-    # 交互式全流程安装与配置
-    pwsh -File .\desktop\apps\rime\rime.ps1
-
-    # 强制重新安装本体并对齐基线
-    pwsh -File .\desktop\apps\rime\rime.ps1 -Force
-
-    # 安全清洁卸载 (保留用户词库)
-    pwsh -File .\desktop\apps\rime\rime.ps1 -Action Uninstall
-
-    # 清理卸载 (连带删除用户词库)
-    pwsh -File .\desktop\apps\rime\rime.ps1 -Action Uninstall -Purge
+    可选，指定本地官方离线安装包路径（不存在直接报错）。
 #>
 
 [CmdletBinding()]
@@ -56,9 +21,7 @@ param(
     [ValidateSet("Sync", "Check", "Uninstall")]
     [string]$Action = "Sync",
 
-    [switch]$Yes,
     [switch]$Force,
-    [switch]$Purge,
     [string]$InstallDir = "D:\prog\Rime",
     [string]$InstallerPath
 )
@@ -69,22 +32,18 @@ $ProgressPreference = "SilentlyContinue"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】本脚本已全面转向 PowerShell 7+ (pwsh)，不兼容旧版 Windows PowerShell 5.1。请使用 'pwsh' 执行本脚本。"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
     throw "【权限错误】小狼毫属于系统 TSF 输入法组件，必须以管理员身份运行此脚本！"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if (-not $consoleUser) { $consoleUser = $currentUser }
-
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】检测到终端运行身份 [$currentUser] 与当前桌面登录用户 [$consoleUser] 不一致！为防止将用户配置错误写入 [$currentUser] 账户，请直接在 [$consoleUser] 桌面会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 # ==============================================================================
@@ -132,9 +91,7 @@ function Test-ValidPeExecutable {
 # ==============================================================================
 # 3. 目标路径智能探测与初始化
 # ==============================================================================
-$AppId        = "rime"
 $AppName      = "小狼毫输入法 (Weasel / Rime)"
-$ProcessName  = "WeaselServer"
 
 $GoldenInstallDir = "D:\prog\Rime"
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
@@ -165,29 +122,35 @@ function Get-RimeUserDirectory {
     }
 }
 
-function Remove-RimeUserDirectory {
-    param([Parameter(Mandatory)][string]$Directory)
-    try {
-        $item = Get-Item -LiteralPath $Directory -Force -ErrorAction Stop
-    } catch [System.Management.Automation.ItemNotFoundException] {
-        return
+function Assert-RimeSafeInstallDir {
+    param([Parameter(Mandatory)][string]$Path)
+    if ($Path -notmatch '^[A-Za-z]:[\\/]' -or -not [IO.Path]::IsPathFullyQualified($Path)) {
+        throw "小狼毫安装目录必须是本地盘符绝对路径（拒绝相对路径与 UNC 路径）: $Path"
     }
-    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw "实际用户目录不是普通目录，未删除或解绑；请自行处理: $Directory"
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($full -eq [IO.Path]::GetPathRoot($full).TrimEnd('\')) {
+        throw "拒绝将磁盘根目录作为小狼毫安装目录: $Path"
     }
-    $fullPath = [IO.Path]::GetFullPath($Directory)
-    if ($fullPath.TrimEnd('\') -eq [IO.Path]::GetPathRoot($fullPath).TrimEnd('\')) {
-        throw "实际用户目录为磁盘或共享根目录，拒绝删除: $Directory"
+    $cursor = $full
+    while ($cursor) {
+        if (Test-Path -LiteralPath $cursor) {
+            $item = Get-Item -LiteralPath $cursor -Force -ErrorAction Stop
+            if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "小狼毫安装目录或父目录不是普通目录或为重解析点，已阻断操作: $cursor"
+            }
+        }
+        $cursor = [IO.Path]::GetDirectoryName($cursor)
     }
-    Remove-Item -LiteralPath $Directory -Recurse -Force -ErrorAction Stop
-    try {
-        $null = Get-Item -LiteralPath $Directory -Force -ErrorAction Stop
-    } catch [System.Management.Automation.ItemNotFoundException] {
-        Write-Host "   - [已删除] 实际用户目录: $Directory" -ForegroundColor Yellow
-        return
-    }
-    throw "实际用户目录仍存在，删除未完成: $Directory"
+    return $full
 }
+
+function Assert-AppStopped {
+    if (Get-Process -ErrorAction Stop | Where-Object ProcessName -in @('WeaselServer', 'WeaselDeployer', 'WeaselSetup')) {
+        throw '小狼毫仍在运行，请切换输入法并自行退出小狼毫及部署工具后重新执行。'
+    }
+}
+
+$cleanInstallDir = Assert-RimeSafeInstallDir -Path $cleanInstallDir
 
 $ConfDir = Get-RimeUserDirectory
 
@@ -274,15 +237,22 @@ function Invoke-RimeDeployment {
     )
     $binary = Get-Item -LiteralPath $Deployer -Force -ErrorAction Stop
     if ($binary.PSIsContainer) { throw "部署器不是可执行文件: $Deployer" }
-    $process = Start-Process -FilePath $Deployer -ArgumentList '/deploy' -Wait -PassThru -ErrorAction Stop
-    if ($process.ExitCode -ne 0) {
-        throw "WeaselDeployer /deploy 失败 (退出码: $($process.ExitCode))；未启动 WeaselServer，已写入的配置保留。"
+    $process = Start-Process -FilePath $Deployer -ArgumentList '/deploy' -PassThru -ErrorAction Stop
+    try {
+        if (-not $process.WaitForExit(120000)) {
+            throw "WeaselDeployer /deploy 在 120 秒内未退出；未启动 WeaselServer，请等待其结束后重试。"
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "WeaselDeployer /deploy 失败 (退出码: $($process.ExitCode))；未启动 WeaselServer，已写入的配置保留。"
+        }
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
     }
     $status = Get-RimeBuildStatus -Directory $Directory
     if (-not $status.SchemaMatches -or -not $status.PrismMatches) {
         throw "部署命令退出成功，但产物检查未通过：default.yaml=$($status.SchemaActual)；Prism=$($status.PrismActual)；未启动 WeaselServer，已写入的配置保留。"
     }
-    Write-Host '✔ /deploy 命令完成；方案声明与 Prism 文件大小检查通过。未验证输入法运行时加载或二进制索引完整性。' -ForegroundColor Green
+    Write-Host '✓ /deploy 命令完成；方案声明与 Prism 文件大小检查通过。未验证输入法运行时加载或二进制索引完整性。' -ForegroundColor Green
 }
 
 # 权威输入法 TIP 标识符 (依据 Weasel TSF 注册及 Windows 语言列表规范)
@@ -412,13 +382,7 @@ function Set-RimeInputMethodActive {
 }
 
 function Remove-RimeInputMethodRegistration {
-    $langs = $null
-    try {
-        $langs = Get-WinUserLanguageList -ErrorAction Stop
-    } catch {
-        Write-Host "   - 无法读取用户语言列表，跳过输入法列表注销。" -ForegroundColor DarkGray
-        return
-    }
+    $langs = Get-WinUserLanguageList -ErrorAction Stop
 
     $changed = $false
     foreach ($lang in @($langs)) {
@@ -438,9 +402,36 @@ function Remove-RimeInputMethodRegistration {
     }
 
     if ($changed) {
-        Set-WinUserLanguageList -LanguageList $langs -Force -ErrorAction SilentlyContinue
+        Set-WinUserLanguageList -LanguageList $langs -Force -ErrorAction Stop
         Write-Host "   - 已从用户语言列表中注销小狼毫输入法（绝不主动添加微软自带输入法）。" -ForegroundColor Gray
     }
+}
+
+function Remove-RimeEmptyDirectoryTree {
+    param([Parameter(Mandatory = $true)][string]$RootDir)
+    if (-not (Test-Path -LiteralPath $RootDir)) { return $true }
+    $rootItem = Get-Item -LiteralPath $RootDir -Force -ErrorAction Stop
+    if ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "目录为重解析点，拒绝清理: $RootDir"
+    }
+    if (-not $rootItem.PSIsContainer) { return $false }
+
+    $children = @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop)
+    $allRemoved = $true
+    foreach ($child in $children) {
+        if ($child.PSIsContainer -and -not ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            if (-not (Remove-RimeEmptyDirectoryTree -RootDir $child.FullName)) {
+                $allRemoved = $false
+            }
+        } else {
+            $allRemoved = $false
+        }
+    }
+    if ($allRemoved -and @(Get-ChildItem -LiteralPath $RootDir -Force -ErrorAction Stop).Count -eq 0) {
+        Remove-Item -LiteralPath $RootDir -Force -ErrorAction Stop
+        return $true
+    }
+    return $false
 }
 
 function Get-RimeLanguagePackStatus {
@@ -530,116 +521,175 @@ $HighValueUserData = @(
 # 4. 独立流转分支：清洁卸载 (-Action Uninstall)
 # ==============================================================================
 if ($Action -eq "Uninstall") {
-    if (-not $Yes) {
-        Write-Host "`n▲ [清洁卸载警示] 即将注销系统 TSF 组件并卸载小狼毫输入法！" -ForegroundColor Yellow
-        if ($Purge) {
-            Write-Host "▲ 【检测到 -Purge 参数：以下用户数据将被清理】:" -ForegroundColor Red
-            foreach ($d in $HighValueUserData) {
-                Write-Host ("   - {0}" -f $d) -ForegroundColor DarkRed
+    Assert-AppStopped
+
+    Write-Host "`n◊ [清洁卸载警示] 即将注销系统 TSF 组件并卸载小狼毫输入法！" -ForegroundColor Yellow
+    Write-Host "∘ 【数据安全保护：以下高价值用户数据将默认保留在实机】:" -ForegroundColor Green
+    foreach ($d in $HighValueUserData) {
+        Write-Host ("   - {0}" -f $d) -ForegroundColor Gray
+    }
+    Write-Host "↳ 卸载仅移除程序本体与系统 TSF 注册，末尾将核验保留词库并输出手动彻底清理命令。`n" -ForegroundColor Cyan
+
+    $confirm = (Read-Host "确认注销系统组件并清理小狼毫本体（保留用户词库）? [y/N]").Trim()
+    if ($confirm -notmatch '^(y|yes)$') {
+        Write-Host "∅ 用户已取消卸载操作，安全退出。`n" -ForegroundColor DarkGray
+        return
+    }
+
+    Assert-AppStopped
+    Write-Host "`n↦ [清洁卸载模式] 正在调用官方卸载器注销系统 TSF 组件并清理环境..." -ForegroundColor Yellow
+
+    # 1. 精确定位官方卸载器：优先从 Uninstall\Weasel 注册表绑定并校验位于安装目录内；缺失时回退目录内唯一且元数据匹配 Weasel/小狼毫 的 uninstall.exe
+    $hasInstalledBinary = ($null -ne $realServerExe -or $null -ne $deployerExe)
+    $uninstallerMatches = [System.Collections.Generic.List[string]]::new()
+    $cleanInstallPrefix = $cleanInstallDir.TrimEnd('\') + '\'
+    foreach ($uninstReg in @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Weasel",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Weasel"
+    )) {
+        if (Test-Path -LiteralPath $uninstReg) {
+            $regProp = Get-ItemProperty -LiteralPath $uninstReg -Name "UninstallString" -ErrorAction SilentlyContinue
+            if ($null -ne $regProp -and -not [string]::IsNullOrWhiteSpace([string]$regProp.UninstallString)) {
+                $rawCmd = ([string]$regProp.UninstallString).Trim()
+                $regExe = if ($rawCmd -match '^"([^"]+)"') { $Matches[1] } else { ($rawCmd -split '\s+')[0] }
+                if ([IO.Path]::IsPathFullyQualified($regExe)) {
+                    $normExe = [IO.Path]::GetFullPath($regExe)
+                    if ($normExe.StartsWith($cleanInstallPrefix, [StringComparison]::OrdinalIgnoreCase) -and (Test-ValidPeExecutable $normExe)) {
+                        $uninstallerMatches.Add($normExe)
+                    }
+                }
             }
-            Write-Host "▲ 该操作不可逆，用户词库、短语与客制配置将被删除！`n" -ForegroundColor Red
-        } else {
-            Write-Host "○ 【数据安全保护：以下高价值用户数据将默认保留在实机】:" -ForegroundColor Green
-            foreach ($d in $HighValueUserData) {
-                Write-Host ("   - {0}" -f $d) -ForegroundColor Gray
+        }
+    }
+    if ($uninstallerMatches.Count -eq 0 -and (Test-Path -LiteralPath $cleanInstallDir -PathType Container)) {
+        $candidates = [System.Collections.Generic.List[string]]::new()
+        $directUninst = Join-Path $cleanInstallDir "uninstall.exe"
+        if (Test-ValidPeExecutable $directUninst) { $candidates.Add($directUninst) }
+        foreach ($sub in @(Get-ChildItem -LiteralPath $cleanInstallDir -Directory -ErrorAction SilentlyContinue)) {
+            $subUninst = Join-Path $sub.FullName "uninstall.exe"
+            if (Test-ValidPeExecutable $subUninst) { $candidates.Add($subUninst) }
+        }
+        foreach ($cand in $candidates) {
+            $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($cand)
+            $metaText = "$($fvi.ProductName) $($fvi.FileDescription) $($fvi.OriginalFilename) $($fvi.CompanyName)"
+            if ($metaText -match '(?i)Weasel|小狼毫|Rime') {
+                $uninstallerMatches.Add($cand)
             }
-            Write-Host "→ 默认卸载仅移除程序本体与系统 TSF 注册。若需连带清理词库，请指定 -Purge 开关。`n" -ForegroundColor Cyan
+        }
+    }
+    $uniqueUninst = @($uninstallerMatches | Select-Object -Unique)
+    if ($uniqueUninst.Count -gt 1) {
+        throw "在 [$cleanInstallDir] 检测到多个候选 uninstall.exe，无法唯一确定官方卸载器：$($uniqueUninst -join ', ')"
+    }
+    if ($hasInstalledBinary -and $uniqueUninst.Count -eq 0) {
+        throw "检测到小狼毫本体但缺少官方卸载器 (uninstall.exe)；已阻断卸载，请先修复安装。"
+    }
+
+    if ($uniqueUninst.Count -eq 1) {
+        $foundUninst = $uniqueUninst[0]
+        $uninstParent = Split-Path -Path $foundUninst -Parent
+        Write-Host "   - 正在调用官方反安装引擎: $foundUninst (/S _?=$uninstParent)..." -ForegroundColor Gray
+        $uninstProc = Start-Process -FilePath $foundUninst -ArgumentList @("/S", "_?=$uninstParent") -PassThru -ErrorAction Stop
+        try {
+            if (-not $uninstProc.WaitForExit(60000)) {
+                throw "小狼毫官方卸载器在 60 秒内未退出；请等待其结束后重新巡检。"
+            }
+            if ($uninstProc.ExitCode -ne 0) {
+                throw "小狼毫官方卸载器异常退出 (退出码: $($uninstProc.ExitCode))；未继续清理残留。"
+            }
+        } finally {
+            if ($null -ne $uninstProc) { $uninstProc.Dispose() }
         }
 
-        $promptText = if ($Purge) {
-            "确认注销输入法组件并删除程序本体与词库目录? [y/N]"
-        } else {
-            "确认注销系统组件并清理小狼毫本体（保留用户词库）? [y/N]"
+        $retries = 0
+        while ($retries -lt 10 -and ((Find-WeaselExecutable -BaseDir $cleanInstallDir -ExeName "WeaselServer.exe") -or (Find-WeaselExecutable -BaseDir $cleanInstallDir -ExeName "WeaselDeployer.exe"))) {
+            Start-Sleep -Milliseconds 500
+            $retries++
         }
-        $confirm = (Read-Host $promptText).Trim()
-        if ($confirm -notmatch '^(y|yes)$') {
-            Write-Host "[-] 用户已取消卸载操作，安全退出。`n" -ForegroundColor DarkGray
-            return
+        if ((Find-WeaselExecutable -BaseDir $cleanInstallDir -ExeName "WeaselServer.exe") -or (Find-WeaselExecutable -BaseDir $cleanInstallDir -ExeName "WeaselDeployer.exe")) {
+            throw "小狼毫官方卸载器已退出，但 WeaselServer.exe 或 WeaselDeployer.exe 仍存在；未进入残留清理。"
         }
     }
 
-    Write-Host "`n▶ [清洁卸载模式] 正在终止进程、注销系统 TSF 组件并清理环境..." -ForegroundColor Yellow
+    $cleanupErrors = [System.Collections.Generic.List[string]]::new()
 
-    # 1. 强制终止常驻进程
-    Get-Process -Name "WeaselServer", "WeaselDeployer", "WeaselSetup" -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Milliseconds 800
-
-    # 2. 调用官方反注册命令 (非阻塞脱钩与注销)
-    $uninstallerCandidates = [System.Collections.Generic.List[string]]::new()
-    if (Test-Path $cleanInstallDir) {
-        $u = Get-ChildItem -LiteralPath $cleanInstallDir -Filter "*uninstall*.exe" -Recurse -Depth 3 -ErrorAction SilentlyContinue |
-            Where-Object { Test-ValidPeExecutable $_.FullName } | Select-Object -First 1
-        if ($u) { $uninstallerCandidates.Add($u.FullName) }
-    }
-    if ($currentRegInstallDir -and (Test-Path $currentRegInstallDir)) {
-        $u = Get-ChildItem -LiteralPath $currentRegInstallDir -Filter "*uninstall*.exe" -Recurse -Depth 3 -ErrorAction SilentlyContinue |
-            Where-Object { Test-ValidPeExecutable $_.FullName } | Select-Object -First 1
-        if ($u) { $uninstallerCandidates.Add($u.FullName) }
-    }
-
-    $foundUninst = $uninstallerCandidates | Select-Object -First 1
-    if ($foundUninst) {
-        Write-Host "   - 正在调用官方反安装引擎: $foundUninst..." -ForegroundColor Gray
-        $uninstProc = Start-Process -FilePath $foundUninst -ArgumentList "/S" -PassThru -ErrorAction SilentlyContinue
-        if ($uninstProc) {
-            $swUninst = [System.Diagnostics.Stopwatch]::StartNew()
-            while ($swUninst.Elapsed.TotalSeconds -lt 15) {
-                if ($uninstProc.HasExited) { break }
-                Start-Sleep -Milliseconds 500
-            }
-            if (-not $uninstProc.HasExited) {
-                $uninstProc | Stop-Process -Force -ErrorAction SilentlyContinue
-            }
-        }
-        Start-Sleep -Seconds 2
-    }
-
-    # 3. 注销系统 TSF 组件注册表分支
+    # 2. 注销系统 TSF 组件注册表分支
     @(
         "HKLM:\SOFTWARE\Rime",
         "HKLM:\SOFTWARE\WOW6432Node\Rime",
         "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Weasel",
         "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Weasel"
     ) | ForEach-Object {
-        if (Test-Path $_) { Remove-Item -Path $_ -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $_) {
+            try { Remove-Item -LiteralPath $_ -Recurse -Force -ErrorAction Stop }
+            catch { $cleanupErrors.Add("清理注册表项 [$_] 失败: $($_.Exception.Message)") }
+        }
     }
-    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "WeaselServer" -ErrorAction SilentlyContinue
+    if (Get-ItemProperty -LiteralPath "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "WeaselServer" -ErrorAction SilentlyContinue) {
+        try { Remove-ItemProperty -LiteralPath "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "WeaselServer" -Force -ErrorAction Stop }
+        catch { $cleanupErrors.Add("移除 WeaselServer 自启项失败: $($_.Exception.Message)") }
+    }
     Write-Host "   - 已移除 Rime 注册表项与自启动项。" -ForegroundColor Gray
 
-    # 4. 从当前用户语言列表中注销小狼毫输入法 (不主动添加微软自带输入法)
-    Remove-RimeInputMethodRegistration
+    # 3. 从当前用户语言列表中注销小狼毫输入法 (不主动添加微软自带输入法)
+    try { Remove-RimeInputMethodRegistration }
+    catch { $cleanupErrors.Add("注销小狼毫输入法列表项失败: $($_.Exception.Message)") }
 
-    # 5. 仅处理已探测的实际用户目录，保留 HKCU 原生目录设置与用户已有链接。
-    if ($Purge) {
-        Remove-RimeUserDirectory -Directory $ConfDir
-    } else {
-        Write-Host "   - [数据安全保护] 保留实际用户目录及原生目录设置: $ConfDir" -ForegroundColor Green
+    # 4. 清理安装根目录纯空残留 (原厂卸载后仅自底向上清理空目录，非空未知残留不强删，移交 HumanHandoff)
+    $manualCmds = [System.Collections.Generic.List[string]]::new()
+    if (Test-Path -LiteralPath $cleanInstallDir) {
+        try {
+            if (Remove-RimeEmptyDirectoryTree -RootDir $cleanInstallDir) {
+                Write-Host "   - 已清理基准安装空目录: $cleanInstallDir" -ForegroundColor Gray
+            } else {
+                Write-Host "   - [安全保留] 安装目录内存在原厂未移除的非空残留，已跳过递归删除: $cleanInstallDir" -ForegroundColor Yellow
+                $manualCmds.Add("Remove-Item -LiteralPath '$cleanInstallDir' -Recurse -Force")
+            }
+        } catch { $cleanupErrors.Add("清理安装目录 [$cleanInstallDir] 失败: $($_.Exception.Message)") }
     }
 
-    # 6. 清理安装根目录
-    if (Test-Path $cleanInstallDir) {
-        Remove-Item -Path $cleanInstallDir -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "   - 已清理基准安装目录: $cleanInstallDir" -ForegroundColor Gray
-    }
-
-    # 7. 清理快捷方式
+    # 5. 清理快捷方式
     @(
         (Join-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" "小狼毫输入法"),
+        (Join-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" "Weasel"),
         (Join-Path ([Environment]::GetFolderPath("Desktop")) "小狼毫输入法.lnk")
     ) | ForEach-Object {
-        if (Test-Path $_) { Remove-Item -Path $_ -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $_) {
+            try { Remove-Item -LiteralPath $_ -Recurse -Force -ErrorAction Stop }
+            catch { $cleanupErrors.Add("清理快捷方式 [$_] 失败: $($_.Exception.Message)") }
+        }
     }
 
-    Write-Host "`n✔ [清洁卸载完成] 小狼毫输入法核心组件已成功移除。`n" -ForegroundColor Green
+    # 6. 保留用户词库目录，并核验后输出精确手动彻底清除命令
+    if (Test-Path -LiteralPath $ConfDir) {
+        Write-Host "   - [数据安全保护] 保留实际用户目录及原生目录设置: $ConfDir" -ForegroundColor Green
+        $manualCmds.Add("Remove-Item -LiteralPath '$ConfDir' -Recurse -Force")
+    }
+    if (Test-Path -LiteralPath 'HKCU:\Software\Rime') {
+        $manualCmds.Add("Remove-Item -LiteralPath 'HKCU:\Software\Rime' -Recurse -Force")
+    }
+    if ($manualCmds.Count -gt 0) {
+        Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData ("小狼毫核心已卸载，以下用户词库目录及 HKCU 原生配置已保留。如需彻底无残留清除，请手动执行：`n" + ($manualCmds -join "`n"))
+    }
+
+    if ($cleanupErrors.Count -gt 0) {
+        throw "小狼毫卸载完成，但残留清理存在 $($cleanupErrors.Count) 项失败：$($cleanupErrors -join '; ')"
+    }
+
+    Write-Host "`n✓ [清洁卸载完成] 小狼毫输入法核心组件已成功移除。`n" -ForegroundColor Green
     return
 }
 
 # ==============================================================================
 # 5. 阶段 1: 全量只读嗅探与差异呈现 (Plan & Diff)
 # ==============================================================================
+if (-not [string]::IsNullOrWhiteSpace($InstallerPath) -and -not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+    throw "指定的离线安装包路径不存在: [$InstallerPath]。"
+}
+
 Write-Host "`n====================================================================" -ForegroundColor Cyan
 Write-Host "  应用生命周期管理与基线巡检: $AppName (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1} | 目标基线: {2}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查"), $cleanInstallDir) -ForegroundColor DarkGray
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查 | 目标基线: {1}" -f $Action, $cleanInstallDir) -ForegroundColor DarkGray
 Write-Host "  实际用户目录: $ConfDir" -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
@@ -655,12 +705,11 @@ $actualServerStatus = if ($isServerReady) {
 }
 $isServerMatch = $isServerReady
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isServerMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isServerMatch) { " ✓" } else { " ◊" }
     模块     = "本体"
     属性     = "WeaselServer 核心运行时"
     实机     = $actualServerStatus
     基线     = "已就绪于 $cleanInstallDir"
-    状态判定 = if ($isServerMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isServerMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -677,12 +726,11 @@ if (-not $isServerMatch) {
 $isDeployerReady = [bool]($deployerExe -and (Test-ValidPeExecutable $deployerExe))
 $actualDepStatus = if ($isDeployerReady) { "已就绪 ($deployerExe)" } else { "缺失未就绪" }
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isDeployerReady) { " ✔" } else { " ▲" }
+    状态     = if ($isDeployerReady) { " ✓" } else { " ◊" }
     模块     = "本体"
     属性     = "WeaselDeployer 编译部署器"
     实机     = $actualDepStatus
     基线     = "已就绪于版本子树"
-    状态判定 = if ($isDeployerReady) { "✔ 匹配" } else { "✘ 缺失" }
 })
 if (-not $isDeployerReady) {
     $DiffList.Add([PSCustomObject]@{
@@ -708,12 +756,11 @@ $actualTsfStatus = if ($isTsfRegistered -and $isTsfPathAligned) {
 }
 $isTsfMatch = $isTsfRegistered -and $isTsfPathAligned
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isTsfMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isTsfMatch) { " ✓" } else { " ◊" }
     模块     = "系统"
     属性     = "系统 TSF 输入法注册 (Rime\Weasel)"
     实机     = $actualTsfStatus
     基线     = "已注册且关联至 $cleanInstallDir"
-    状态判定 = if ($isTsfMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isTsfMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -730,12 +777,11 @@ if (-not $isTsfMatch) {
 $langPackStatus = Get-RimeLanguagePackStatus
 $isLangPackMatch = $langPackStatus.IsCompliant
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isLangPackMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isLangPackMatch) { " ✓" } else { " ◊" }
     模块     = "系统"
     属性     = "系统显示语言 (zh-CN 语言包)"
     实机     = $langPackStatus.ActualStatus
     基线     = "已安装 zh-CN 语言包 (首选显示)"
-    状态判定 = if ($isLangPackMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isLangPackMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -752,12 +798,11 @@ if (-not $isLangPackMatch) {
 $imeStatus = Get-RimeInputMethodStatus
 $isImeMatch = $imeStatus.IsCompliant
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isImeMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isImeMatch) { " ✓" } else { " ◊" }
     模块     = "系统"
     属性     = "用户输入法激活 (WinUserLanguageList -> Rime)"
     实机     = $imeStatus.ActualStatus
     基线     = "已激活小狼毫 (排除微软拼音)"
-    状态判定 = if ($isImeMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isImeMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -766,7 +811,7 @@ if (-not $isImeMatch) {
         实机状态 = $imeStatus.ActualStatus
         期望基线 = "已激活小狼毫 (排除微软拼音)"
         Purpose  = "将小狼毫 TIP 注册为当前用户中文首选输入法并移除系统自带微软拼音"
-        Impact   = "中文语言由小狼毫独占接管，避免双输入法焦点冲突与系统自愈切回微软拼音"
+        Impact   = "移除微软拼音并将小狼毫置为中文首选输入法，避免与微软拼音冲突及系统自愈切回微软拼音"
     })
 }
 
@@ -774,12 +819,11 @@ if (-not $isImeMatch) {
 $iceSchema = Join-Path $ConfDir "rime_ice.schema.yaml"
 $hasIceDict = Test-Path -LiteralPath $iceSchema
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($hasIceDict) { " ✔" } else { " ▲" }
+    状态     = if ($hasIceDict) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "雾凇拼音核心词库 (rime_ice.schema.yaml)"
     实机     = if ($hasIceDict) { "已就绪" } else { "缺失未就绪" }
     基线     = "已落地于 $ConfDir"
-    状态判定 = if ($hasIceDict) { "✔ 匹配" } else { "✘ 缺失" }
 })
 if (-not $hasIceDict) {
     $DiffList.Add([PSCustomObject]@{
@@ -804,12 +848,11 @@ $actualSchemaStatus = if ($isSchemaMatch) {
     "<缺省未配>"
 }
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isSchemaMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isSchemaMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "默认主方案 (default.custom.yaml -> schema)"
     实机     = $actualSchemaStatus
     基线     = "rime_ice"
-    状态判定 = if ($isSchemaMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isSchemaMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -827,12 +870,11 @@ $ctrlVal = Get-YamlScalar -Content $defRaw -Key "Control_L"
 $isCtrlMatch = ($ctrlVal -ieq "commit_code")
 $actualCtrlStatus = if ($ctrlVal) { $ctrlVal } else { "<缺省未配>" }
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isCtrlMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isCtrlMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "中英切换按键 (default.custom.yaml -> Control_L)"
     实机     = $actualCtrlStatus
     基线     = "commit_code"
-    状态判定 = if ($isCtrlMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isCtrlMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -850,12 +892,11 @@ $shiftVal = Get-YamlScalar -Content $defRaw -Key "Shift_L"
 $isShiftMatch = ($shiftVal -ieq "noop")
 $actualShiftStatus = if ($shiftVal) { $shiftVal } else { "<缺省未配>" }
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isShiftMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isShiftMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "Shift 屏蔽防误触 (default.custom.yaml -> Shift_L)"
     实机     = $actualShiftStatus
     基线     = "noop"
-    状态判定 = if ($isShiftMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isShiftMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -876,12 +917,11 @@ if (-not $horizVal) { $horizVal = Get-YamlScalar -Content $weaselRaw -Key "horiz
 $isHorizMatch = ($horizVal -ieq "true")
 $actualHorizStatus = if ($horizVal) { $horizVal } else { "<缺省未配>" }
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isHorizMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isHorizMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "候选词横排布局 (weasel.custom.yaml -> style/horizontal)"
     实机     = $actualHorizStatus
     基线     = "true"
-    状态判定 = if ($isHorizMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isHorizMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -900,12 +940,11 @@ if (-not $candVal) { $candVal = Get-YamlScalar -Content $weaselRaw -Key "max_num
 $isCandMatch = ($candVal -eq "5")
 $actualCandStatus = if ($candVal) { $candVal } else { "<缺省未配>" }
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isCandMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isCandMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "候选词单页数量 (weasel.custom.yaml -> max_number_of_candidates)"
     实机     = $actualCandStatus
     基线     = "5"
-    状态判定 = if ($isCandMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isCandMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -924,12 +963,11 @@ if (-not $aaVal) { $aaVal = Get-YamlScalar -Content $weaselRaw -Key "antialias_m
 $isAaMatch = ($aaVal -ieq "directwrite")
 $actualAaStatus = if ($aaVal) { $aaVal } else { "<缺省未配>" }
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isAaMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isAaMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "矢量平滑排版 (weasel.custom.yaml -> style/antialias_mode)"
     实机     = $actualAaStatus
     基线     = "directwrite"
-    状态判定 = if ($isAaMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isAaMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -948,12 +986,11 @@ if (-not $csVal) { $csVal = Get-YamlScalar -Content $weaselRaw -Key "color_schem
 $isCsMatch = ($csVal -ieq "weasel_modern")
 $actualCsStatus = if ($csVal) { $csVal } else { "<缺省未配>" }
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isCsMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isCsMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "视觉皮肤主题 (weasel.custom.yaml -> style/color_scheme)"
     实机     = $actualCsStatus
     基线     = "weasel_modern"
-    状态判定 = if ($isCsMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isCsMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -971,12 +1008,11 @@ $buildStatus = Get-RimeBuildStatus -Directory $ConfDir
 $isBuildDefMatch = $buildStatus.SchemaMatches
 $actualBuildDefStatus = $buildStatus.SchemaActual
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($isBuildDefMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isBuildDefMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "衍生方案声明 (build/default.yaml)"
     实机     = $actualBuildDefStatus
     基线     = "rime_ice"
-    状态判定 = if ($isBuildDefMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isBuildDefMatch) {
     $DiffList.Add([PSCustomObject]@{
@@ -993,12 +1029,11 @@ if (-not $isBuildDefMatch) {
 $hasPrismBin = $buildStatus.PrismMatches
 $actualPrismStatus = $buildStatus.PrismActual
 $AuditBoard.Add([PSCustomObject]@{
-    状态     = if ($hasPrismBin) { " ✔" } else { " ▲" }
+    状态     = if ($hasPrismBin) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "衍生词库 Prism 索引 (build/rime_ice.prism.bin)"
     实机     = $actualPrismStatus
     基线     = "已就绪"
-    状态判定 = if ($hasPrismBin) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $hasPrismBin) {
     $DiffList.Add([PSCustomObject]@{
@@ -1011,105 +1046,122 @@ if (-not $hasPrismBin) {
     })
 }
 
-if (-not $Yes) {
-    Write-Host "`n▶ [巡检看板] 小狼毫输入法受控属性基线审计清单:" -ForegroundColor Cyan
-    $AuditBoard | Select-Object 状态, 模块, 属性, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
-}
+Write-Host "`n↦ [巡检看板] 小狼毫输入法受控属性基线审计清单:" -ForegroundColor Cyan
+$AuditBoard | Select-Object 状态, 模块, 属性, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
 
 $isInstalled = $isServerMatch -and $isDeployerReady -and $isTsfMatch
 
 if ($Action -eq "Check") {
     if ($DiffList.Count -eq 0) {
-        Write-Host "✔ [状态合规] 所有受控属性与编译产物均与工程基线完全一致，无需调整。`n" -ForegroundColor Green
+        Write-Host "✓ [状态合规] 所有受控属性与编译产物均与工程基线完全一致，无需调整。`n" -ForegroundColor Green
     } else {
-        Write-Host ("▲ 共发现 {0} 项基线偏离。执行默认模式 (-Action Sync) 即可自动对齐。`n" -f $DiffList.Count) -ForegroundColor Yellow
+        Write-Host ("◊ 共发现 {0} 项基线偏离。执行默认模式 (-Action Sync) 即可自动对齐。`n" -f $DiffList.Count) -ForegroundColor Yellow
     }
     return
 }
 
 if ($DiffList.Count -eq 0 -and $isInstalled -and -not $Force) {
-    Write-Host "✔ [状态合规] 所有受控属性与策略均已符合工程基线，无需执行写入变更。`n" -ForegroundColor Green
+    Write-Host "✓ [状态合规] 所有受控属性与策略均已符合工程基线，无需执行写入变更。`n" -ForegroundColor Green
     return
 }
 
 if ($DiffList.Count -gt 0) {
-    Write-Host "`n▶ [差异清单] 检测到以下受控属性偏离工程基线:" -ForegroundColor Cyan
+    Write-Host "`n↦ [差异清单] 检测到以下受控属性偏离工程基线:" -ForegroundColor Cyan
     $DiffList | Format-Table -AutoSize | Out-String | Write-Host
 }
 
 # ==============================================================================
 # 6. 阶段 2: 审查门禁与并发安全 (Gate - Shift-Left Transparency)
 # ==============================================================================
-
-# 6.1 运行态并发防覆写硬门禁
-function Assert-AppStopped {
-    if (Get-Process -ErrorAction Stop | Where-Object ProcessName -in @('WeaselServer', 'WeaselDeployer', 'WeaselSetup')) {
-        throw '小狼毫仍在运行，请切换输入法并自行退出小狼毫及部署工具后重新执行。'
-    }
-}
 Assert-AppStopped
 
 # 6.2 未安装或强制部署审查门禁
 $needBinaryDeploy = (-not $isInstalled) -or $Force
 if ($needBinaryDeploy) {
-    if (-not $Yes) {
-        $promptMsg = if (-not $isInstalled) {
-            "未在受控基线 [$cleanInstallDir] 检测到合规的小狼毫输入法，是否立即拉取官方安装包进行部署？[Y/n]"
-        } else {
-            "已开启强制重新部署 (-Force)，是否重新运行小狼毫安装器覆盖部署受控基线？[Y/n]"
-        }
-        $shouldInstall = (Read-Host $promptMsg).Trim()
-        if ($shouldInstall -match '^(n|no)$') {
-            Write-Host "[-] 操作已由用户取消，安全退出。`n" -ForegroundColor DarkGray
-            return
-        }
+    $promptMsg = if (-not $isInstalled) {
+        "未在受控基线 [$cleanInstallDir] 检测到合规的小狼毫输入法，是否立即拉取官方安装包进行部署？[Y/n]"
+    } else {
+        "已开启强制重新部署 (-Force)，是否重新运行小狼毫安装器覆盖部署受控基线？[Y/n]"
+    }
+    $shouldInstall = (Read-Host $promptMsg).Trim()
+    if ($shouldInstall -match '^(n|no)$') {
+        Write-Host "∅ 操作已由用户取消，安全退出。`n" -ForegroundColor DarkGray
+        return
     }
 }
 
 # 6.3 策略审查门禁 (Shift-Left Gate: 目的与影响结构化逐项直出)
-if (-not $Yes) {
-    Write-Host "`n▶ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
-    Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
-    $idx = 1
-    foreach ($p in $DiffList) {
-        Write-Host ("`n   [{0}] {1}" -f $idx, $p.受控属性) -ForegroundColor Yellow
-        Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.实机状态, $p.期望基线) -ForegroundColor DarkGray
-        Write-Host ("       - [目的] {0}" -f $p.Purpose) -ForegroundColor White
-        Write-Host ("       - [影响] {0}" -f $p.Impact) -ForegroundColor Gray
-        $idx++
-    }
+Write-Host "`n↦ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
+Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
+$idx = 1
+foreach ($p in $DiffList) {
+    Write-Host ("`n   [{0}] {1}" -f $idx, $p.受控属性) -ForegroundColor Yellow
+    Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.实机状态, $p.期望基线) -ForegroundColor DarkGray
+    Write-Host ("       - [目的] {0}" -f $p.Purpose) -ForegroundColor White
+    Write-Host ("       - [影响] {0}" -f $p.Impact) -ForegroundColor Gray
+    $idx++
+}
 
-    $gateChoice = (Read-Host "`n确认应用上述工程基线配置? [Y] 确认执行 / [Q] 退出 (默认 Y)").Trim()
-    if ($gateChoice -notin @('', 'Y', 'y', 'YES', 'yes', 'Q', 'q', 'QUIT', 'quit', 'N', 'n', 'NO', 'no')) {
-        throw '无效授权输入；未执行本模块写入。'
-    }
-    if ($gateChoice -match '^(q|quit|n|no)$') {
-        Write-Host "[-] 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
-        return
-    }
+$gateChoice = (Read-Host "`n确认应用上述工程基线配置? [Y] 确认执行 / [Q] 退出 (默认 Y)").Trim()
+if ($gateChoice -notin @('', 'Y', 'y', 'YES', 'yes', 'Q', 'q', 'QUIT', 'quit', 'N', 'n', 'NO', 'no')) {
+    throw '无效授权输入；未执行本模块写入。'
+}
+if ($gateChoice -match '^(q|quit|n|no)$') {
+    Write-Host "∅ 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
+    return
 }
 
 # ==============================================================================
 # 7. 阶段 3: 单向原子落盘 (Apply)
 # ==============================================================================
 
-# 7.1 程序本体安装或覆盖升级
+# 7.1 程序本体安装或覆盖升级 (先验摘要/PE/防降级，再预置 InstallDir 并调用安装器)
 Assert-AppStopped
 if ($needBinaryDeploy) {
-    Write-Host "`n▶ 正在准备安装小狼毫输入法核心本体至受控基线 [$cleanInstallDir]..." -ForegroundColor Cyan
+    Write-Host "`n↦ 正在准备安装小狼毫输入法核心本体至受控基线 [$cleanInstallDir]..." -ForegroundColor Cyan
     $installerExe = $InstallerPath
-    if (-not $installerExe -or -not (Test-Path $installerExe)) {
-        $installerExe = Join-Path $env:TEMP "weasel-installer.exe"
-        if (-not $Force -and (Test-Path $installerExe) -and ((Get-Item $installerExe).Length -ge 10MB)) {
-            Write-Host "   ✔ 命中已缓存的安装包: $installerExe ($([math]::Round((Get-Item $installerExe).Length / 1MB, 2)) MB)" -ForegroundColor Green
-        } else {
-            $relApi = "https://api.github.com/repos/rime/weasel/releases/latest"
-            Write-Host "   - 正在查询 GitHub 最新 Release..." -ForegroundColor Gray
-            $rel = Invoke-RestMethod -Uri $relApi -Headers @{ "User-Agent" = "vpsbase-rime-script" } -TimeoutSec 15
-            $asset = $rel.assets | Where-Object { $_.name -match 'weasel-.*-installer\.exe$' } | Select-Object -First 1
-            if (-not $asset) { throw "未在 GitHub 最新 Release 中匹配到小狼毫安装程序" }
+    if ([string]::IsNullOrWhiteSpace($installerExe)) {
+        $relApi = "https://api.github.com/repos/rime/weasel/releases/latest"
+        Write-Host "   - 正在查询 GitHub 最新 Release..." -ForegroundColor Gray
+        $rel = Invoke-RestMethod -Uri $relApi -Headers @{ "User-Agent" = "vpsbase-rime-script" } -TimeoutSec 15
+        $asset = $rel.assets | Where-Object { $_.name -match '^weasel-.*-installer\.exe$' } | Select-Object -First 1
+        if (-not $asset) { throw "未在 GitHub 最新 Release 中匹配到小狼毫安装程序" }
+        if (-not ($asset.PSObject.Properties['digest'] -and [string]$asset.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
+            throw "GitHub Release 资产 [$($asset.name)] 缺少不可变 SHA-256 digest，已阻断未校验下载。"
+        }
+        $expectedHash = $Matches[1]
 
-            Invoke-DownloadFile -Url $asset.browser_download_url -OutFile $installerExe -Description "小狼毫安装包"
+        $installerExe = Join-Path $env:TEMP $asset.name
+        $isCacheHit = $false
+        if (-not $Force -and (Test-Path -LiteralPath $installerExe -PathType Leaf) -and (Test-ValidPeExecutable $installerExe) -and ((Get-Item -LiteralPath $installerExe).Length -ge 5MB)) {
+            $actualHash = (Get-FileHash -LiteralPath $installerExe -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($actualHash -ieq $expectedHash) {
+                $isCacheHit = $true
+                Write-Host "   ✓ 命中已校验 SHA-256 的版本化安装包: $installerExe ($([math]::Round((Get-Item -LiteralPath $installerExe).Length / 1MB, 2)) MB)" -ForegroundColor Green
+            } else {
+                Remove-Item -LiteralPath $installerExe -Force -ErrorAction Stop
+            }
+        }
+
+        if (-not $isCacheHit) {
+            Invoke-DownloadFile -Url $asset.browser_download_url -OutFile $installerExe -Description "小狼毫安装包 ($($asset.name))" -MinBytes (5 * 1024 * 1024)
+            $actualHash = (Get-FileHash -LiteralPath $installerExe -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($actualHash -ine $expectedHash) {
+                Remove-Item -LiteralPath $installerExe -Force -ErrorAction SilentlyContinue
+                throw "小狼毫安装包 SHA-256 摘要校验失败 (实测: $actualHash, 预期: $expectedHash)。"
+            }
+        }
+    }
+
+    if (-not (Test-ValidPeExecutable $installerExe)) {
+        throw "小狼毫安装包不是有效的 Windows PE 可执行文件: $installerExe"
+    }
+    if (-not $Force -and $realServerExe -and (Test-Path -LiteralPath $realServerExe -PathType Leaf)) {
+        $curVer = $null; $pkgVer = $null
+        $curRaw = ([System.Diagnostics.FileVersionInfo]::GetVersionInfo($realServerExe).FileVersion -split '\s+')[0].Trim()
+        $pkgRaw = ([System.Diagnostics.FileVersionInfo]::GetVersionInfo($installerExe).FileVersion -split '\s+')[0].Trim()
+        if ([version]::TryParse($curRaw, [ref]$curVer) -and [version]::TryParse($pkgRaw, [ref]$pkgVer) -and $pkgVer -lt $curVer) {
+            throw "拒绝降级覆盖：待安装版本 ($pkgRaw) 低于已安装版本 ($curRaw)；如确需覆盖请显式传入 -Force。"
         }
     }
 
@@ -1123,27 +1175,26 @@ if ($needBinaryDeploy) {
         "HKLM:\SOFTWARE\WOW6432Node\Rime\Weasel",
         "HKCU:\Software\Rime\Weasel"
     ) | ForEach-Object {
-        if (-not (Test-Path $_)) { New-Item -Path $_ -Force | Out-Null }
-        Set-ItemProperty -Path $_ -Name "InstallDir" -Value $cleanInstallDir -Force
+        if (-not (Test-Path -LiteralPath $_)) { New-Item -Path $_ -Force -ErrorAction Stop | Out-Null }
+        Set-ItemProperty -LiteralPath $_ -Name "InstallDir" -Value $cleanInstallDir -Force -ErrorAction Stop
     }
 
     Write-Host "   - 正在静默安装小狼毫至基准目录: $cleanInstallDir..." -ForegroundColor Gray
-    if (-not (Test-Path $cleanInstallDir)) {
-        New-Item -ItemType Directory -Path $cleanInstallDir -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $cleanInstallDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $cleanInstallDir -Force -ErrorAction Stop | Out-Null
     }
 
     # NSIS 进程调用：原生参数契约 /S /D=... (末尾无引号传递)
-    $proc = Start-Process -FilePath $installerExe -ArgumentList "/S /D=$cleanInstallDir" -PassThru
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt 90) {
-        Start-Sleep -Seconds 1
-    }
-
-    if (-not $proc.HasExited) {
-        throw '小狼毫安装器在 90 秒内未退出；请确认安装结果后重试。'
-    }
-    if ($proc.ExitCode -ne 0) {
-        throw "小狼毫安装程序异常退出 (退出码: $($proc.ExitCode))；未继续写入词库。"
+    $proc = Start-Process -FilePath $installerExe -ArgumentList "/S /D=$cleanInstallDir" -PassThru -ErrorAction Stop
+    try {
+        if (-not $proc.WaitForExit(90000)) {
+            throw '小狼毫安装器在 90 秒内未退出；请确认安装结果后重试。'
+        }
+        if ($proc.ExitCode -ne 0) {
+            throw "小狼毫安装程序异常退出 (退出码: $($proc.ExitCode))；未继续写入词库。"
+        }
+    } finally {
+        if ($null -ne $proc) { $proc.Dispose() }
     }
     Start-Sleep -Seconds 2
 
@@ -1158,48 +1209,96 @@ if ($needBinaryDeploy) {
         throw "小狼毫安装完成，但在目标基准目录 [$cleanInstallDir] 下未能定位到 WeaselDeployer.exe！"
     }
 
-    Write-Host "✔ 小狼毫二进制本体已成功就绪于受控基线: $realServerExe" -ForegroundColor Green
+    Write-Host "✓ 小狼毫二进制本体已成功就绪于受控基线: $realServerExe" -ForegroundColor Green
 }
 
 if ((Get-RimeUserDirectory) -ine $ConfDir) {
     throw 'Weasel 实际用户目录在巡检后发生变化，未写入词库或补丁；请重新执行。'
 }
 
-# 7.2 部署雾凇拼音词库 (rime-ice)
+# 7.2 部署雾凇拼音词库 (rime-ice 官方 Release full.zip + SHA-256 + 防 zip-slip 审计)
 Assert-AppStopped
 if (-not $hasIceDict) {
-    Write-Host "`n▶ 正在拉取雾凇拼音 (rime-ice) 词库资产..." -ForegroundColor Cyan
-    $iceZip = Join-Path $env:TEMP "rime-ice.zip"
-    $iceUrl = "https://github.com/iDvel/rime-ice/archive/refs/heads/main.zip"
-    Invoke-DownloadFile -Url $iceUrl -OutFile $iceZip -Description "雾凇拼音词库包"
+    Write-Host "`n↦ 正在拉取雾凇拼音 (rime-ice) 官方 Release 词库资产..." -ForegroundColor Cyan
+    $iceRel = Invoke-RestMethod -Uri "https://api.github.com/repos/iDvel/rime-ice/releases/latest" -Headers @{ "User-Agent" = "vpsbase-rime-script" } -TimeoutSec 15
+    $iceAsset = $iceRel.assets | Where-Object { $_.name -ceq 'full.zip' } | Select-Object -First 1
+    if (-not $iceAsset) { throw "未在 iDvel/rime-ice 最新 Release 中匹配到 full.zip 词库包。" }
+    if (-not ($iceAsset.PSObject.Properties['digest'] -and [string]$iceAsset.digest -match '^sha256:([0-9a-fA-F]{64})$')) {
+        throw "iDvel/rime-ice Release 资产 [full.zip] 缺少不可变 SHA-256 digest，已阻断未校验下载。"
+    }
+    $expectedIceHash = $Matches[1]
+    $iceZip = Join-Path $env:TEMP ("rime-ice-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    Invoke-DownloadFile -Url $iceAsset.browser_download_url -OutFile $iceZip -Description "雾凇拼音词库包 ($($iceRel.tag_name))" -MinBytes (1024 * 1024)
 
     $iceTemp = Join-Path $env:TEMP ("rimeice-" + [Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $iceTemp -Force | Out-Null
+    New-Item -ItemType Directory -Path $iceTemp -Force -ErrorAction Stop | Out-Null
 
     try {
-        Write-Host "   - 正在解压雾凇拼音词库资产 (文件较多，请稍候)..." -ForegroundColor Gray
-        Expand-Archive -Path $iceZip -DestinationPath $iceTemp -Force
-        $unzippedDir = Join-Path $iceTemp "rime-ice-main"
-        if (-not (Test-Path $unzippedDir)) {
-            $unzippedDir = Get-ChildItem -Path $iceTemp -Directory | Select-Object -First 1
+        $actualIceHash = (Get-FileHash -LiteralPath $iceZip -Algorithm SHA256 -ErrorAction Stop).Hash
+        if ($actualIceHash -ine $expectedIceHash) {
+            throw "雾凇拼音词库包 SHA-256 摘要校验失败 (实测: $actualIceHash, 预期: $expectedIceHash)。"
         }
 
-        if (-not (Test-Path -LiteralPath $ConfDir)) {
-            New-Item -ItemType Directory -Path $ConfDir -Force | Out-Null
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($iceZip)
+        try {
+            $iceTempFull = [IO.Path]::GetFullPath($iceTemp).TrimEnd('\') + '\'
+            foreach ($entry in $zipArchive.Entries) {
+                $entryPath = $entry.FullName
+                if ([IO.Path]::IsPathRooted($entryPath) -or $entryPath -match '^[A-Za-z]:' -or (($entryPath -split '[/\\]') -contains '..')) {
+                    throw "雾凇拼音词库压缩包包含非法路径条目（疑似 zip-slip）: [$entryPath]"
+                }
+                $resolvedEntry = [IO.Path]::GetFullPath((Join-Path $iceTemp $entryPath))
+                if (-not $resolvedEntry.StartsWith($iceTempFull, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "雾凇拼音词库压缩包条目越界: [$entryPath]"
+                }
+            }
+        } finally {
+            $zipArchive.Dispose()
+        }
+
+        Write-Host "   - 正在解压并校验雾凇拼音词库资产 (文件较多，请稍候)..." -ForegroundColor Gray
+        Expand-Archive -LiteralPath $iceZip -DestinationPath $iceTemp -Force -ErrorAction Stop
+        $unzippedDir = $null
+        if (Test-Path -LiteralPath (Join-Path $iceTemp "rime_ice.schema.yaml") -PathType Leaf) {
+            $unzippedDir = $iceTemp
+        } else {
+            $topDirs = @(Get-ChildItem -LiteralPath $iceTemp -Directory)
+            if ($topDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $topDirs[0].FullName "rime_ice.schema.yaml") -PathType Leaf)) {
+                $unzippedDir = $topDirs[0].FullName
+            }
+        }
+        if (-not $unzippedDir) {
+            throw "雾凇拼音词库压缩包解压后缺少 rime_ice.schema.yaml，拒绝覆盖用户目录 [$ConfDir]。"
+        }
+
+        if (Test-Path -LiteralPath $ConfDir) {
+            $confItem = Get-Item -LiteralPath $ConfDir -Force -ErrorAction Stop
+            if (-not $confItem.PSIsContainer -or ($confItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "用户词库目录为非目录或重解析点，拒绝写入: $ConfDir"
+            }
+        } else {
+            New-Item -ItemType Directory -Path $ConfDir -Force -ErrorAction Stop | Out-Null
         }
 
         Assert-AppStopped
-        Copy-Item -Path "$unzippedDir\*" -Destination $ConfDir -Recurse -Force
-        Write-Host "✔ 雾凇拼音词库资产已成功解压部署至: $ConfDir" -ForegroundColor Green
+        Copy-Item -Path (Join-Path $unzippedDir '*') -Destination $ConfDir -Recurse -Force -ErrorAction Stop
+        Write-Host "✓ 雾凇拼音词库资产已成功解压部署至: $ConfDir" -ForegroundColor Green
     } finally {
-        if (Test-Path $iceZip) { Remove-Item -Path $iceZip -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $iceTemp) { Remove-Item -Path $iceTemp -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $iceZip) {
+            try { Remove-Item -LiteralPath $iceZip -Force -ErrorAction Stop }
+            catch { Write-Warning "清理雾凇词库压缩包失败 [$iceZip]: $($_.Exception.Message)" }
+        }
+        if (Test-Path -LiteralPath $iceTemp) {
+            try { Remove-Item -LiteralPath $iceTemp -Recurse -Force -ErrorAction Stop }
+            catch { Write-Warning "清理雾凇词库临时解压目录失败 [$iceTemp]: $($_.Exception.Message)" }
+        }
     }
 }
 
 # 7.3 注入声明式 YAML 补丁
 Assert-AppStopped
-Write-Host "`n▶ 正在单向对齐声明式 YAML 受控基线补丁..." -ForegroundColor Cyan
+Write-Host "`n↦ 正在单向对齐声明式 YAML 受控基线补丁..." -ForegroundColor Cyan
 
 # default.custom.yaml: 纯全拼、Control 切换中英
 $defaultYaml = @'
@@ -1248,7 +1347,7 @@ patch:
     comment_text_color: 0x888888
 '@
 [System.IO.File]::WriteAllText($weaselCustom, $weaselYaml, [System.Text.UTF8Encoding]::new($false))
-Write-Host "✔ default.custom.yaml 与 weasel.custom.yaml 补丁注入完成。" -ForegroundColor Green
+Write-Host "✓ default.custom.yaml 与 weasel.custom.yaml 补丁注入完成。" -ForegroundColor Green
 
 # 保证雾凇词库纯净性 (清理非基线客制补丁)
 $iceCustom = Join-Path $ConfDir "rime_ice.custom.yaml"
@@ -1257,7 +1356,7 @@ if (Test-Path -LiteralPath $iceCustom) {
 }
 
 # 7.4 调用 WeaselDeployer 编译部署
-Write-Host "`n▶ 正在调用 WeaselDeployer 进行词库编译与衍生状态收敛..." -ForegroundColor Cyan
+Write-Host "`n↦ 正在调用 WeaselDeployer 进行词库编译与衍生状态收敛..." -ForegroundColor Cyan
 if (-not $deployerExe -or -not (Test-Path -LiteralPath $deployerExe)) {
     $deployerExe = Find-WeaselExecutable -BaseDir $cleanInstallDir -ExeName "WeaselDeployer.exe"
 }
@@ -1269,16 +1368,16 @@ Assert-AppStopped
 Invoke-RimeDeployment -Deployer $deployerExe -Directory $ConfDir
 
 # 7.5 用户输入法激活与系统显示语言原子收敛
-Write-Host "`n▶ 正在单向对齐当前用户输入法配置与中文语言环境 (WinUserLanguageList)..." -ForegroundColor Cyan
+Write-Host "`n↦ 正在单向对齐当前用户输入法配置与中文语言环境 (WinUserLanguageList)..." -ForegroundColor Cyan
 Set-RimeInputMethodActive -Status (Get-RimeInputMethodStatus)
 
 $langPackCurrent = Get-RimeLanguagePackStatus
 if (-not $langPackCurrent.IsCompliant) {
     Install-RimeLanguagePack
     Set-RimeInputMethodActive -Status (Get-RimeInputMethodStatus)
-    Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData '已安装简体中文语言包并锁定小狼毫为中文唯一输入法；请在部署完成后统一重启计算机以完全生效。'
+    Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData '已安装简体中文语言包、移除微软拼音并将小狼毫设为首选中文输入法；请在部署完成后统一重启计算机以完全生效。'
 }
-Write-Host "✔ 当前用户输入法与显示语言已对齐：已激活小狼毫并排除系统自带微软拼音。" -ForegroundColor Green
+Write-Host "✓ 当前用户输入法与显示语言已对齐：已激活小狼毫并排除系统自带微软拼音。" -ForegroundColor Green
 
 # 启动 WeaselServer 服务
 if (-not $realServerExe -or -not (Test-Path $realServerExe)) {
@@ -1292,7 +1391,7 @@ if ($realServerExe -and (Test-Path $realServerExe)) {
 # 8. 阶段 4: 尾部简报与动态真待办 (Report)
 # ==============================================================================
 Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host "  ✔ [$AppName] 工程基线与词库部署完成！" -ForegroundColor Green
+Write-Host "  ✓ [$AppName] 工程基线与词库部署完成！" -ForegroundColor Green
 Write-Host "====================================================================" -ForegroundColor Green
 Write-Host "   - 部署路径: $cleanInstallDir" -ForegroundColor Gray
 Write-Host "   - 编译检查: /deploy 退出成功，rime_ice 方案声明与 Prism 文件大小检查通过；实际输入待验证" -ForegroundColor Gray

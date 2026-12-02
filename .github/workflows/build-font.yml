@@ -22,22 +22,21 @@ env:
 jobs:
   build:
     name: Build & Package Font Artifacts
-    if: github.repository == 'Lokyael/vpsbase' && github.event.deleted != true
+    if: github.repository == 'Lokyael/vpsbase' && github.event.deleted != true && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    concurrency:
-      group: maple-mono-assets
-      queue: max
+    timeout-minutes: 25
     permissions:
-      contents: write # 推送 assets 分支
+      contents: read
     steps:
       - name: Checkout Triggering Commit
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Clone Upstream Maple Font
         run: |
-          git clone --depth 1 -b v7 https://github.com/subframe7536/maple-font _build_maple
+          git clone -q --depth 1 -b v7 https://github.com/subframe7536/maple-font _build_maple
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -49,78 +48,274 @@ jobs:
       - name: Install Build Dependencies
         working-directory: _build_maple
         run: |
-          pip install -r requirements.txt
+          printf '::group::Install Build Dependencies\n'
+          trap 'printf "::endgroup::\n"' EXIT
+          pip install --disable-pip-version-check -q -r requirements.txt
 
       - name: Compile Fonts
         working-directory: _build_maple
         run: |
+          set -euo pipefail
           cp ../tools/fonts/maple-mono/config.json ./config.json
-          python build.py --cn --cn-wenyuan --nf --nf-mono --no-liga --no-hinted --ttf-only --least-styles
+          build_log=$(mktemp)
+          group_open=1
+          cleanup_font_build() {
+            rm -f -- "$build_log"
+            if (( group_open )); then
+              printf '::endgroup::\n'
+            fi
+          }
+          trap cleanup_font_build EXIT
+          printf '::group::Compile Fonts (upstream build.py)\n'
+          rc=0
+          python build.py --cn --cn-wenyuan --nf --nf-mono --no-liga --no-hinted --ttf-only --least-styles 2>&1 | tee "$build_log" || rc=${PIPESTATUS[0]}
+          printf '::endgroup::\n'
+          group_open=0
+          if (( rc != 0 )); then
+            printf '✗ Maple Mono 构建失败 (exit=%d)，末尾诊断如下:\n' "$rc" >&2
+            tail -n 80 "$build_log" >&2 || true
+            if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+              printf '::error::Maple Mono build.py failed (exit=%d); see tail diagnostics above\n' "$rc"
+            fi
+            exit "$rc"
+          fi
 
       - name: Assemble & Package Artifacts
+        id: package
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p _dist_pkg
-          # 仅收集最终的 NF-CN 目标字体产物，剔除纯西文等中间产物
-          find _build_maple/fonts/ -type f -name "*CN*.ttf" -exec cp {} _dist_pkg/ \;
+          FONT_LIST=$(mktemp)
+          trap 'rm -f -- "${FONT_LIST}"' EXIT
 
-          TTF_COUNT=$(find _dist_pkg/ -type f -name "*.ttf" | wc -l)
-          echo "▶ 提取目标字体数量: ${TTF_COUNT}"
-          if [ "${TTF_COUNT}" -eq 0 ]; then
-            echo "✘ 未检索到目标 *CN*.ttf 字体文件！" >&2
+          # 仅收集最终的 NF-CN 目标字体产物，剔除纯西文等中间产物
+          find _build_maple/fonts/ -type f -name '*CN*.ttf' -print0 > "${FONT_LIST}"
+          mapfile -d '' -t FONT_SOURCES < "${FONT_LIST}"
+          if (( ${#FONT_SOURCES[@]} == 0 )); then
+            echo "✗ 未检索到目标 *CN*.ttf 字体文件！" >&2
+            exit 1
+          fi
+
+          declare -A SEEN_FONTS=()
+          for src in "${FONT_SOURCES[@]}"; do
+            base=$(basename -- "${src}")
+            if [[ -n "${SEEN_FONTS[${base}]:-}" ]]; then
+              echo "✗ 检测到同名目标字体冲突: ${base} (${SEEN_FONTS[${base}]} 与 ${src})" >&2
+              exit 1
+            fi
+            SEEN_FONTS["${base}"]="${src}"
+            install -m 0644 -- "${src}" "_dist_pkg/${base}"
+          done
+
+          find _dist_pkg/ -maxdepth 1 -type f -name '*.ttf' -print0 > "${FONT_LIST}"
+          mapfile -d '' -t DIST_FONTS < "${FONT_LIST}"
+          echo "↦ 提取目标字体数量: ${#DIST_FONTS[@]}"
+          if (( ${#DIST_FONTS[@]} != ${#FONT_SOURCES[@]} )); then
+            echo "✗ 目标字体打包数量不一致: 源=${#FONT_SOURCES[@]}, 目标=${#DIST_FONTS[@]}" >&2
+            exit 1
+          fi
+
+          REQUIRED_FONTS=(
+            "MapleMonoNL-NFMono-CN-Regular.ttf"
+            "MapleMonoNL-NFMono-CN-Bold.ttf"
+            "MapleMonoNL-NFMono-CN-Italic.ttf"
+            "MapleMonoNL-NFMono-CN-BoldItalic.ttf"
+          )
+          for req in "${REQUIRED_FONTS[@]}"; do
+            if [[ -z "${SEEN_FONTS[${req}]:-}" ]]; then
+              echo "✗ 缺少预期目标字体字重: ${req}" >&2
+              exit 1
+            fi
+          done
+          if (( ${#DIST_FONTS[@]} != ${#REQUIRED_FONTS[@]} )); then
+            echo "✗ 目标字体数量与四字重契约不符: 实际=${#DIST_FONTS[@]}, 预期=${#REQUIRED_FONTS[@]}" >&2
             exit 1
           fi
 
           cp tools/fonts/maple-mono/config.json _dist_pkg/
           cp tools/fonts/maple-mono/README.md _dist_pkg/
 
-          (cd _dist_pkg && zip -9 -r ../latest-maple-mono-nl.zip .)
+          (cd _dist_pkg && zip -q -9 -r ../latest-maple-mono-nl.zip .)
 
           ZIP_SIZE=$(stat -c%s "latest-maple-mono-nl.zip")
-          echo "▶ 归档包体积: ${ZIP_SIZE} bytes"
+          ZIP_SHA256=$(sha256sum "latest-maple-mono-nl.zip" | awk '{print $1}')
+          echo "↦ 归档包体积: ${ZIP_SIZE} bytes (SHA256: ${ZIP_SHA256})"
           if [ "${ZIP_SIZE}" -gt 104857600 ]; then
-            echo "✘ 归档包体积超出 GitHub 单文件 100MB 限制 (${ZIP_SIZE} bytes)！" >&2
+            echo "✗ 归档包体积超出 GitHub 单文件 100MB 限制 (${ZIP_SIZE} bytes)！" >&2
             exit 1
           fi
+
+      - name: Upload Font Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: maple-mono-nl-zip
+          path: latest-maple-mono-nl.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: Deploy Font Assets
+    needs: build
+    if: github.repository == 'Lokyael/vpsbase' && github.event.deleted != true && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: maple-mono-assets
+      queue: max
+    permissions:
+      contents: write # 推送 assets 分支
+    steps:
+      - name: Checkout Triggering Commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Check Current Font Inputs
         id: current
         shell: bash
         run: |
           mapfile -t paths <<< "$FONT_INPUTS"
-          git fetch --no-tags --depth=1 origin refs/heads/main
+          git fetch -q --no-tags --depth=1 origin refs/heads/main
           if git --literal-pathspecs diff --quiet --no-ext-diff --no-renames \
             'HEAD^{tree}' 'FETCH_HEAD^{tree}' -- "${paths[@]}"; then
             echo 'publish=true' >> "$GITHUB_OUTPUT"
           elif [[ $? -eq 1 ]]; then
-            echo '▲ 本次构建的字体输入与当前 main 不同，保留现有字体包。'
+            echo '◊ 本次构建的字体输入与当前 main 不同，保留现有字体包。'
             echo 'publish=false' >> "$GITHUB_OUTPUT"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              printf -- '### Maple Mono NL Assets\n\n- ∅ `skipped` (inputs drifted from current `main`)\n\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
-            echo '✘ 无法比较本次构建与当前 main 的字体输入' >&2
+            echo '✗ 无法比较本次构建与当前 main 的字体输入' >&2
             exit 1
+          fi
+
+      - name: Download Font Artifact
+        if: steps.current.outputs.publish == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: maple-mono-nl-zip
+          path: .
+
+      - name: Verify Downloaded Font Archive
+        id: verify-archive
+        if: steps.current.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="latest-maple-mono-nl.zip"
+          if [[ ! -f "$archive" ]]; then
+            echo "✗ 缺失字体归档产物 $archive！" >&2
+            if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+              printf '::error::Missing font archive artifact: %s\n' "$archive"
+            fi
+            exit 1
+          fi
+          zip_size=$(stat -c%s "$archive")
+          if (( zip_size == 0 || zip_size > 104857600 )); then
+            echo "✗ 归档包体积异常: ${zip_size} bytes" >&2
+            if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+              printf '::error::Invalid font archive size: %s bytes\n' "$zip_size"
+            fi
+            exit 1
+          fi
+          if ! python3 - "$archive" <<'PY'
+          import stat, sys, zipfile
+
+          expected = {
+              "MapleMonoNL-NFMono-CN-Regular.ttf",
+              "MapleMonoNL-NFMono-CN-Bold.ttf",
+              "MapleMonoNL-NFMono-CN-Italic.ttf",
+              "MapleMonoNL-NFMono-CN-BoldItalic.ttf",
+              "config.json",
+              "README.md",
+          }
+          actual = set()
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              for info in zf.infolist():
+                  name = info.filename
+                  if name.startswith("/") or "\\" in name or ".." in name.split("/"):
+                      raise SystemExit(f"✗ 归档含非法路径: {name}")
+                  mode = (info.external_attr >> 16) & 0o170000
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"✗ 归档含符号链接: {name}")
+                  if info.is_dir():
+                      continue
+                  if name in actual:
+                      raise SystemExit(f"✗ 归档含重复条目: {name}")
+                  actual.add(name)
+          if actual != expected:
+              missing = sorted(expected - actual)
+              extra = sorted(actual - expected)
+              raise SystemExit(f"✗ 归档内容与字体产物契约不符: 缺失={missing}, 额外={extra}")
+          PY
+          then
+            if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+              printf '::error::Font archive verification failed\n'
+            fi
+            exit 1
+          fi
+          zip_sha256=$(sha256sum "$archive" | awk '{print $1}')
+          echo "✓ 归档包校验通过: ${zip_size} bytes (SHA256: ${zip_sha256})"
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            printf 'zip_size=%s\nzip_sha256=%s\n' "$zip_size" "$zip_sha256" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Deploy to Assets Branch
+        id: deploy
         if: steps.current.outputs.publish == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ZIP_SIZE: ${{ steps.verify-archive.outputs.zip_size }}
+          ZIP_SHA256: ${{ steps.verify-archive.outputs.zip_sha256 }}
         run: |
-          DEPLOY_DIR=$(mktemp -d)
-          trap 'rm -rf "${DEPLOY_DIR}"' EXIT
-
-          cp latest-maple-mono-nl.zip "${DEPLOY_DIR}/"
-          cd "${DEPLOY_DIR}"
-
-          git init -b assets
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add latest-maple-mono-nl.zip
-          git commit -m "chore: update auto-built Maple Mono NL assets"
-
-          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          if ! git push --force origin assets; then
-            echo "✘ 推送至 assets 孤儿分支失败！" >&2
-            echo "→ 请排查：" >&2
-            echo "   1. 仓库 Settings -> Actions -> General -> Workflow permissions 是否已勾选 'Read and write permissions'" >&2
-            echo "   2. 仓库是否配置了分支保护规则或规则集阻断了强制推送" >&2
+          set -euo pipefail
+          if [[ -z "${GITHUB_TOKEN}" ]]; then
+            echo "✗ 未检测到 GITHUB_TOKEN，无法推送 assets 分支！" >&2
+            exit 1
+          fi
+          if [[ ! -f latest-maple-mono-nl.zip ]]; then
+            echo "✗ 缺失字体归档产物 latest-maple-mono-nl.zip！" >&2
             exit 1
           fi
 
-          echo "✔ 成功发布最新 Maple Mono NL 等宽字体基线至 assets 孤儿分支"
+          DEPLOY_DIR=$(mktemp -d)
+          trap 'rm -rf -- "${DEPLOY_DIR}"' EXIT
+
+          cp -- latest-maple-mono-nl.zip "${DEPLOY_DIR}/"
+          cd "${DEPLOY_DIR}"
+
+          git init -q -b assets
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add latest-maple-mono-nl.zip
+          git commit -q -m "chore: update auto-built Maple Mono NL assets"
+
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)"
+          if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+            printf '::add-mask::%s\n' "${AUTH_HEADER}"
+          fi
+          if ! GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+            GIT_CONFIG_VALUE_0="${AUTH_HEADER}" \
+            git push -q --force origin assets; then
+            echo "✗ 推送至 assets 孤儿分支失败！" >&2
+            echo "↳ 请排查：" >&2
+            echo "   1. 仓库 Settings -> Actions -> General -> Workflow permissions 是否已勾选 'Read and write permissions'" >&2
+            echo "   2. 仓库是否配置了分支保护规则或规则集阻断了强制推送" >&2
+            if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+              printf '::error::Failed to force-push assets orphan branch\n'
+            fi
+            exit 1
+          fi
+
+          echo "✓ 成功发布最新 Maple Mono NL 等宽字体基线至 assets 孤儿分支"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            printf -- '### Maple Mono NL Assets\n\n- ✓ `deployed` (`assets` · `%s` bytes · `SHA256: %s`)\n\n' \
+              "${ZIP_SIZE:-unknown}" "${ZIP_SHA256:-unknown}" >> "$GITHUB_STEP_SUMMARY"
+          fi

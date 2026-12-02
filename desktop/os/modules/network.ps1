@@ -2,48 +2,17 @@
 <#
 .SYNOPSIS
     网络协议加固与系统更新通道策略基线
-
 .DESCRIPTION
-    Windows 11 网络协议加固、系统安全配置与更新通道策略基线模块。
-    1. 专为 PowerShell 7+ (pwsh) 编写，遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)。
-    2. 物理网卡保留网络提供的默认 DNS 与 IPv6 链路，底座不承担代理隐私隔离；禁用 LLMNR 本地多播解析 (EnableMulticast=0)。
-    3. 禁用 TCP/IP 上的 NetBIOS (NetbiosOptions=2)，切断 137/138/139 广播名称解析，收敛至标准 DNS 栈。
-    4. 启用 TCP 显式拥塞通知 (ECN，RFC 3168)，降低长时延链路丢包重传率。
-    5. 强制远程桌面网络级别身份验证 (NLA)，阻断未设密码本地账户的网络远程登录。
-    6. 禁止 Windows Update 自动覆盖第三方显卡/芯片组驱动，阻断 MRT 恶意软件删除工具推送。
-    7. 配置 Windows 更新通道为下载与安装前通知 (AUOptions=2)，限制登录用户重启，切断 P2P 传递优化以节约带宽。
-    8. 禁用 Microsoft Store 应用在后台静默自动下载与更新。
-    9. Windows Defender 防火墙全域安全基线：锁定 Domain/Private/Public 配置文件全域开启，默认阻断所有未受控入站并允许正常出站。
-    10. 切换中立全球 Anycast 高可用 NTP 时间同步集群 (Cloudflare / Pool / Apple)，加固 3600s 轮询。
-    11. 操作系统分支版本锁定 (TargetReleaseVersion=1)，阻断跨年度大版本静默强升。
-    12. 物理无线网卡漫游灵敏度设为 Low / Lowest，偏向固定位置使用；不关闭漫游，多 AP 移动效果须验收。
-    13. 保留空闲节电 Low 与 MSPower_DeviceEnable=False 目标，控制取决于驱动，不保证延迟或续航收益。
-
+    收敛三配置域防火墙状态、TCP ECN、NetBIOS 禁用、物理无线网卡漫游/空闲节电属性、
+    非域 NTP 校时配置以及 Windows Update 手动通知（AUOptions=2）、版本锁定与驱动排除策略。
 .PARAMETER Action
-    操作模式:
-    - Sync  : 增量收敛加固 (默认，仅修复实机偏离项，保持合规项不动)
-    - Check : 状态体检巡检 (只读诊断受控属性对比，零写入安全退出)
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行单向收敛。
-
-.EXAMPLE
-    # 只读体检巡检
-    pwsh -File .\desktop\os\modules\network.ps1 -Action Check
-
-    # 交互式检查与加固
-    pwsh -File .\desktop\os\modules\network.ps1
-
-    # 无交互一键全量对齐
-    pwsh -File .\desktop\os\modules\network.ps1 -Yes
+    操作模式：Sync（默认）、Check（只读）。
 #>
 
 [CmdletBinding()]
 param(
     [ValidateSet("Sync", "Check")]
-    [string]$Action = "Sync",
-
-    [switch]$Yes
+    [string]$Action = "Sync"
 )
 
 $ErrorActionPreference = "Stop"
@@ -51,20 +20,18 @@ $ErrorActionPreference = "Stop"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】此脚本针对 PowerShell 7 (pwsh) 现代运行时深度定制，严禁在 Windows PowerShell 5.1 下执行！"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
     throw "【权限错误】此脚本必须以管理员身份运行！请右键 pwsh 选择 [以管理员身份运行] 后重新执行。"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$consoleUser] 不一致！为防配置污染，请直接在桌面登录用户会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 # ==============================================================================
@@ -118,6 +85,24 @@ function Test-RegDword {
     return (Get-RegVal $Path $Name) -eq "$ExpectedValue" -and (Get-RegKind $Path $Name) -eq 'DWord'
 }
 
+function Format-RegDwordActual {
+    param([string]$Path, [string]$Name, [int]$ExpectedValue)
+    $val = Get-RegVal $Path $Name
+    $kind = Get-RegKind $Path $Name
+    if ($val -eq "$ExpectedValue" -and $kind -ne 'DWord') { return "$val ($kind)" }
+    return $val
+}
+
+function Get-CompleteFirewallProfiles {
+    $profiles = @(Get-NetFirewallProfile -ErrorAction Stop)
+    $required = @('Domain', 'Private', 'Public')
+    $names = @($profiles | ForEach-Object { [string]$_.Name } | Sort-Object -Unique)
+    if ($profiles.Count -ne 3 -or ($names -join ',') -cne ($required -join ',')) {
+        throw "无法确认完整的三个防火墙配置文件 (Domain/Private/Public)；实际返回：$($names -join ', ')"
+    }
+    return $profiles
+}
+
 function Get-PhysicalWifiAdapters {
     $adapters = @(Get-NetAdapter -Physical -ErrorAction Stop)
     foreach ($nic in $adapters) {
@@ -149,7 +134,7 @@ function Get-WifiAdvancedState {
         }
         # 仅解析驱动公开的英文目标标签（含 Intel 的编号标签），不猜厂商数字语义。
         $targets = @(for ($i = 0; $i -lt $labels.Count; $i++) {
-            if ($labels[$i] -ceq 'Low') { $i }
+            if ($labels[$i] -cmatch '^(?:[0-9]+\.\s*)?Low$') { $i }
         })
         if ($targets.Count -eq 0 -and $Kind -ceq 'Roaming') {
             $targets = @(for ($i = 0; $i -lt $labels.Count; $i++) {
@@ -227,14 +212,16 @@ function Get-NtpConfigurationState {
     if ($null -eq $computer.PartOfDomain) { throw '无法确认域成员状态，未推断独立 NTP 配置。' }
     if ($computer.PartOfDomain) { throw '此基线仅配置独立工作站 NTP；域成员的时间源须由域策略管理。' }
     $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters'
+    $ntpClientKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient'
     $peers = Get-RegVal $key 'NtpServer'
     $type = Get-RegVal $key 'Type'
-    $interval = Get-RegVal 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient' 'SpecialPollInterval'
+    $interval = Format-RegDwordActual $ntpClientKey 'SpecialPollInterval' 3600
+    $intervalOk = Test-RegDword $ntpClientKey 'SpecialPollInterval' 3600
     $target = 'time.cloudflare.com,0x9 pool.ntp.org,0x9 time.apple.com,0x9'
     return @{
         Actual = "Peers=$peers; Type=$type; SpecialPollInterval=$interval"
         Expected = "$target; Type=NTP; SpecialPollInterval=3600 (仅配置值，不代表已加载／校时)"
-        IsCompliant = ($peers -ceq $target -and $type -ceq 'NTP' -and $interval -eq '3600')
+        IsCompliant = ($peers -ceq $target -and $type -ceq 'NTP' -and $intervalOk)
     }
 }
 
@@ -248,8 +235,8 @@ $Rules = @(
         Purpose = "切断局域网未加密链路本地多播名称解析，降低同局域网下 Responder 恶意哈希窃取与投毒风险"
         Impact  = "在没有 DNS 服务器的无头工作组局域网中，无法直接通过单机计算机名互相发现"
         Check   = {
-            $val = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" "EnableMulticast"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient"
+            return @{ Actual = (Format-RegDwordActual $key "EnableMulticast" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "EnableMulticast" 0) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" "EnableMulticast" 0
@@ -313,8 +300,8 @@ $Rules = @(
         Purpose = "强制 RDP 远程桌面连接必须先完成网络级身份认证方可分配图形会话资源，防御未认证远程溢出与 DoS 攻击"
         Impact  = "不支持现代 CredSSP 认证协议的极老旧第三方 RDP 客户端将无法连接"
         Check   = {
-            $val = Get-RegVal "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" "UserAuthentication"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp"
+            return @{ Actual = (Format-RegDwordActual $key "UserAuthentication" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "UserAuthentication" 1) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" "UserAuthentication" 1
@@ -326,8 +313,8 @@ $Rules = @(
         Purpose = "若系统本地账户未设密码，强制切断一切通过网络发起该账户认证的远程交互通道（RDP/SMB/WinRM），阻断横向渗透"
         Impact  = "免密账户仅能在本地物理屏幕前交互式登录，无法通过网络跨机访问"
         Check   = {
-            $val = Get-RegVal "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa" "LimitBlankPasswordUse"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa"
+            return @{ Actual = (Format-RegDwordActual $key "LimitBlankPasswordUse" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "LimitBlankPasswordUse" 1) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SYSTEM\CurrentControlSet\Control\Lsa" "LimitBlankPasswordUse" 1
@@ -337,10 +324,10 @@ $Rules = @(
         Id      = "disable-wu-driver-overwrite"
         Name    = "Windows Update 排除驱动更新 (ExcludeWUDriversInQualityUpdate = 1)"
         Purpose = "阻断系统自动更新静默覆盖显卡公版驱动与主板芯片组驱动，保障驱动完全受控稳定"
-        Impact  = "插入全新即插即用外设时，系统不会自动从 Windows Update 库联网静默安装驱动，需手动安装公版驱动"
+        Impact  = "Windows 质量更新不再自动包含驱动程序（不阻断其他途径的驱动安装）；外设与硬件驱动需按需手动安装"
         Check   = {
-            $val = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" "ExcludeWUDriversInQualityUpdate"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
+            return @{ Actual = (Format-RegDwordActual $key "ExcludeWUDriversInQualityUpdate" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "ExcludeWUDriversInQualityUpdate" 1) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" "ExcludeWUDriversInQualityUpdate" 1
@@ -352,8 +339,8 @@ $Rules = @(
         Purpose = "阻断 Windows 每月累积更新中重复下载并后台慢速扫描的 MRT，节约磁盘与 CPU 周期"
         Impact  = "系统不再接收每月 MRT 静态特征扫描（第三方专业杀毒或 Windows Defender 实时防护已完全覆盖）"
         Check   = {
-            $val = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\MRT" "DontOfferThroughWUAU"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKLM:\SOFTWARE\Policies\Microsoft\MRT"
+            return @{ Actual = (Format-RegDwordActual $key "DontOfferThroughWUAU" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "DontOfferThroughWUAU" 1) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SOFTWARE\Policies\Microsoft\MRT" "DontOfferThroughWUAU" 1
@@ -363,12 +350,12 @@ $Rules = @(
         Id      = "wu-automatic-security-updates"
         Name    = "Windows 更新通道手动控制 (AUOptions = 2，下载与安装前通知)"
         Purpose = "配置更新策略为下载前通知、安装前通知，由用户完全自主决定下载与安装时机，杜绝后台静默下载与安装"
-        Impact  = "系统检测到可用更新时仅在桌面推送通知，不自动下载补丁包，绝不自动重启；必须由用户手动点击下载并安装"
+        Impact  = "系统检测到可用更新时仅在桌面推送通知（AUOptions=2），在存在已登录用户时不自动强制重启（NoAutoRebootWithLoggedOnUsers=1）；须由用户手动下载并安装"
         Check   = {
             $key = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
             $expected = @{ NoAutoUpdate = 0; AUOptions = 2; NoAutoRebootWithLoggedOnUsers = 1 }
-            $actual = @($expected.Keys | Sort-Object | ForEach-Object { "$_=$(Get-RegVal $key $_)" })
-            $pass = @($expected.Keys | Where-Object { (Get-RegVal $key $_) -ne "$($expected[$_])" }).Count -eq 0
+            $actual = @($expected.Keys | Sort-Object | ForEach-Object { "$_=$(Format-RegDwordActual $key $_ $expected[$_])" })
+            $pass = @($expected.Keys | Where-Object { -not (Test-RegDword $key $_ $expected[$_]) }).Count -eq 0
             return @{ Actual = $actual -join ', '; Expected = '自动更新=启用, 更新控制=下载/安装前通知 (AUOptions=2), 登录用户重启限制=启用'; IsCompliant = $pass }
         }
         Apply   = {
@@ -383,8 +370,8 @@ $Rules = @(
         Purpose = "将更新传递优化模式设为仅从微软服务器下载 (0)，严禁向局域网或公网其他电脑上传更新补丁，节约上行带宽"
         Impact  = "同一局域网内有多台电脑同时更新 Windows 时，无法互相通过内网 P2P 共享补丁包，各电脑独立外网下载"
         Check   = {
-            $val = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" "DODownloadMode"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization"
+            return @{ Actual = (Format-RegDwordActual $key "DODownloadMode" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "DODownloadMode" 0) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization" "DODownloadMode" 0
@@ -396,8 +383,8 @@ $Rules = @(
         Purpose = "禁止应用商店在后台未经许可静默下载巨型游戏或应用更新，由用户完全自主决定更新时机"
         Impact  = "应用商店中的应用不会在夜间静默升级，需用户手动打开商店点击检查更新"
         Check   = {
-            $val = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore" "AutoDownload"
-            return @{ Actual = $val; Expected = "2 (已禁用)"; IsCompliant = ($val -eq "2") }
+            $key = "HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore"
+            return @{ Actual = (Format-RegDwordActual $key "AutoDownload" 2); Expected = "2 (已禁用)"; IsCompliant = (Test-RegDword $key "AutoDownload" 2) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore" "AutoDownload" 2
@@ -409,8 +396,7 @@ $Rules = @(
         Purpose = "强制开启 Windows Defender 防火墙三大配置文件，锁定默认入站全部阻断，坚守网络安全最小暴露面"
         Impact  = "本地运行临时网络服务（如临时起 Python HTTP 服务、本地调试端口）时，若未明确放行入站规则，外部设备将无法访问"
         Check   = {
-            $profiles = Get-NetFirewallProfile -ErrorAction Stop
-            if (-not $profiles -or $profiles.Count -lt 3) { throw '无法确认三个防火墙配置文件。' }
+            $profiles = Get-CompleteFirewallProfiles
             $isPass = $true
             $statusList = @()
             foreach ($p in $profiles) {
@@ -425,7 +411,7 @@ $Rules = @(
         }
         Apply   = {
             Set-NetFirewallProfile -Profile Domain, Private, Public -Enabled True -DefaultInboundAction Block -ErrorAction Stop | Out-Null
-            $profiles = Get-NetFirewallProfile -ErrorAction Stop
+            $profiles = Get-CompleteFirewallProfiles
             foreach ($p in $profiles) {
                 if (-not $p.Enabled -or $p.DefaultInboundAction -ne "Block") {
                     throw "防火墙入站阻断策略写入后校验失败：$($p.Name)"
@@ -439,8 +425,7 @@ $Rules = @(
         Purpose = "确保 Windows Defender 防火墙全域默认出站放行，保障本地应用程序正常请求互联网"
         Impact  = "恶意软件发起的出站流量默认不会被出站规则硬阻断，需依赖 Defender 实时防护查杀"
         Check   = {
-            $profiles = Get-NetFirewallProfile -ErrorAction Stop
-            if (-not $profiles -or $profiles.Count -lt 3) { throw '无法确认三个防火墙配置文件。' }
+            $profiles = Get-CompleteFirewallProfiles
             $isPass = $true
             $statusList = @()
             foreach ($p in $profiles) {
@@ -455,7 +440,7 @@ $Rules = @(
         }
         Apply   = {
             Set-NetFirewallProfile -Profile Domain, Private, Public -DefaultOutboundAction Allow -ErrorAction Stop | Out-Null
-            $profiles = Get-NetFirewallProfile -ErrorAction Stop
+            $profiles = Get-CompleteFirewallProfiles
             foreach ($p in $profiles) {
                 if ($p.DefaultOutboundAction -ne "Allow") {
                     throw "防火墙出站放行策略写入后校验失败：$($p.Name)"
@@ -482,8 +467,10 @@ $Rules = @(
                 $service = Get-Service -Name W32Time -ErrorAction Stop
                 if ($null -eq $service) { throw '无法确认 W32Time 服务。' }
                 if ($service.Status -ne 'Running') { Start-Service -Name W32Time -ErrorAction Stop }
+                $global:LASTEXITCODE = $null
                 & w32tm /config /update
-                if ($LASTEXITCODE -ne 0) { throw "请求加载失败 (退出码 $LASTEXITCODE)。" }
+                $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+                if ($exitCode -ne 0) { throw "请求加载失败 (退出码 $exitCode)。" }
             } catch {
                 Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData 'NTP 配置已匹配但加载请求未完成；请检查 W32Time 服务后在管理员 pwsh 执行 w32tm /config /update，并另行验收校时。配置匹配的重跑不会重试加载。'
                 throw
@@ -504,10 +491,10 @@ $Rules = @(
                 throw "无法确认当前系统 Windows 版本号 (DisplayVersion / ReleaseId)。"
             }
             $wuKey = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
-            $trv = Get-RegVal $wuKey "TargetReleaseVersion"
+            $trv = Format-RegDwordActual $wuKey "TargetReleaseVersion" 1
             $trvi = Get-RegVal $wuKey "TargetReleaseVersionInfo"
             $pv = Get-RegVal $wuKey "ProductVersion"
-            $isPass = ($trv -eq "1" -and $trvi -eq "$curVer" -and $pv -eq "Windows 11")
+            $isPass = ((Test-RegDword $wuKey "TargetReleaseVersion" 1) -and $trvi -eq "$curVer" -and $pv -eq "Windows 11")
             return @{
                 Actual      = "TargetReleaseVersion=$trv, VersionInfo=$trvi, Product=$pv"
                 Expected    = "TargetReleaseVersion=1, VersionInfo=$curVer, Product=Windows 11"
@@ -597,7 +584,7 @@ $Rules = @(
 # 阶段 1: Plan & Diff
 Write-Host "`n====================================================================" -ForegroundColor Cyan
 Write-Host "  网络协议加固与系统更新策略基线巡检 (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查")) -ForegroundColor DarkGray
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查" -f $Action) -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 $AuditBoard = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -623,11 +610,11 @@ foreach ($rule in $Rules) {
     $expectedStr = "$($res.Expected)"
 
     $AuditBoard.Add([PSCustomObject]@{
-        状态     = if ($isPass) { " ✔" } else { " ▲" }
+        状态     = if ($isPass) { " ✓" } else { " ◊" }
         规则     = $rule.Name
         实机     = $actualStr
         基线     = $expectedStr
-        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✔ 合规" } else { "✘ 偏离" }
+        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✓ 合规" } else { "✗ 偏离" }
     })
 
     if (-not $isPass -and -not $res.IsUnknown) {
@@ -639,7 +626,7 @@ foreach ($rule in $Rules) {
     }
 }
 
-Write-Host "`n▶ [巡检看板] 网络协议与系统更新原子受控属性审计清单:" -ForegroundColor Cyan
+Write-Host "`n↦ [巡检看板] 网络协议与系统更新原子受控属性审计清单:" -ForegroundColor Cyan
 $AuditBoard | Select-Object 状态, 规则, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
 
 if ($probeErrors.Count -gt 0) {
@@ -648,44 +635,42 @@ if ($probeErrors.Count -gt 0) {
 
 $driftCount = $PendingItems.Count
 if ($driftCount -eq 0) {
-    Write-Host "✔ [状态合规] 网络协议与系统更新通道策略全部合规，无需调整。`n" -ForegroundColor Green
+    Write-Host "✓ [状态合规] 网络协议与系统更新通道策略全部合规，无需调整。`n" -ForegroundColor Green
     return
 }
 
-Write-Host ("▲ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
+Write-Host ("◊ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
 
 if ($Action -eq "Check") {
-    Write-Host "○ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
+    Write-Host "∅ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
     return
 }
 
 # 阶段 2: Gate (Shift-Left: 目的与影响结构化直出)
-if (-not $Yes) {
-    Write-Host "`n▶ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
-    Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
-    $idx = 1
-    foreach ($p in $PendingItems) {
-        Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
-        Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
-        Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
-        Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
-        $idx++
-    }
+Write-Host "`n↦ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
+Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
+$idx = 1
+foreach ($p in $PendingItems) {
+    Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
+    Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
+    Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
+    Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
+    $idx++
+}
 
-    $gateInput = (Read-Host "`n确认对齐上述 $driftCount 项网络与更新基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
-    if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
-    if ($gateInput -match '^[Qq]$') {
-        Write-Host "[-] 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
-        return
-    }
-    if ($gateInput -match '^[Nn]') {
-        Write-Host "[-] 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
-        return
-    }
+$gateInput = (Read-Host "`n确认对齐上述 $driftCount 项网络与更新基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
+if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
+if ($gateInput -match '^[Qq]$') {
+    Write-Host "∅ 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
+    return
+}
+if ($gateInput -match '^[Nn]') {
+    Write-Host "∅ 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
+    return
 }
 
 # 阶段 3: Apply
-Write-Host "`n▶ 正在单向对齐网络加固与更新通道基线..." -ForegroundColor Cyan
+Write-Host "`n↦ 正在单向对齐网络加固与更新通道基线..." -ForegroundColor Cyan
 $appliedCount = 0
 $applyErrors = [Collections.Generic.List[string]]::new()
 
@@ -708,6 +693,6 @@ if ($applyErrors.Count -gt 0) {
 
 # 阶段 4: Report
 Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host ("  ✔ [网络加固完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
+Write-Host ("  ✓ [网络加固完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
 Write-Host "====================================================================`n" -ForegroundColor Green
 return

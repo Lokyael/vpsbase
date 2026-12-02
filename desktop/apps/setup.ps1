@@ -1,36 +1,14 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 <#
 .SYNOPSIS
     工作站核心原生应用生命周期轻聚合编排门面 (Thin Orchestrator Facade)。
-
 .DESCRIPTION
-    统筹调度 desktop\apps\ 目录下的自治原生应用脚本。
-    - 门面编排与子脚本自治：基于 AST 静态内省自动发现子脚本，门面仅负责发现、粗粒度勾选、参数透传与显式待办收集，不维护影子状态机；
-    - 精确匹配应用标识（Exact Match Only），拒绝隐式模糊匹配；
-    - 支持正交生命周期模式：Sync (增量对齐)、Check (只读巡检)、Uninstall (退役清理)；
-    - 全局免交互放行：-Yes。
-
+    单锚点定位 $PSScriptRoot 并通过 AST 静态发现独立应用子脚本（语法错误或参数契约不符硬失败阻断）；
+    仅负责交互/参数选择、动作透传与 HumanHandoff 去重收集，所有变更均需交互确认。
 .PARAMETER Action
-    生命周期操作模式: Sync, Check, Uninstall。缺省时交互选择。
-
+    操作模式：Sync（默认）、Check（只读）、Uninstall。
 .PARAMETER Apps
-    指定执行的应用标识列表 (以逗号分隔，如 'zen-browser,steam' 或 'all')。缺省时交互选择。
-
-.PARAMETER Yes
-    免交互全量确认放行开关。
-
-.EXAMPLE
-    # 交互引导
-    pwsh -File .\desktop\apps\setup.ps1
-
-    # 只读巡检全部应用
-    pwsh -File .\desktop\apps\setup.ps1 -Action Check -Apps all
-
-    # 增量对齐指定应用
-    pwsh -File .\desktop\apps\setup.ps1 -Action Sync -Apps zen-browser,steam -Yes
-
-    # 清洁卸载指定应用
-    pwsh -File .\desktop\apps\setup.ps1 -Action Uninstall -Apps steam
+    精确匹配应用标识列表（逗号分隔或 all，严格区分大小写）。
 #>
 
 [CmdletBinding()]
@@ -38,9 +16,7 @@ param(
     [ValidateSet("Sync", "Check", "Uninstall", "")]
     [string]$Action = "",
 
-    [string[]]$Apps,
-
-    [switch]$Yes
+    [string[]]$Apps
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,31 +25,23 @@ $ProgressPreference = "SilentlyContinue"
 # ==============================================================================
 # 环境校验：PowerShell 7+ 与当前交互用户管理员提权校验
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "本编排门面已全面转向 PowerShell 7+ (pwsh)，不兼容旧版 Windows PowerShell 5.1。请使用 'pwsh' 执行本脚本。"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
     throw "【权限错误】应用生命周期编排涉及系统特权、服务与系统级关联，必须以管理员身份运行！请右键 pwsh 选择 [以管理员身份运行] 后重新执行。"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if (-not $consoleUser) { $consoleUser = $currentUser }
-
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】检测到终端运行身份 [$currentUser] 与当前桌面登录用户 [$consoleUser] 不一致！为防止将受控应用配置与注册表错误写入 [$currentUser] 账户，请直接在 [$consoleUser] 桌面会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 $localCandidates = @(
     @(
-        $(if ($PSScriptRoot) { $PSScriptRoot }),
-        $(if ($PSScriptRoot) { Join-Path $PSScriptRoot "apps" }),
-        (Join-Path $PWD "desktop/apps"),
-        (Join-Path $PWD "scripts/apps"),
-        (Join-Path $PWD "apps")
+        $(if ($PSScriptRoot) { $PSScriptRoot })
     ) | Where-Object { $_ -and (Test-Path $_) }
 )
 
@@ -87,13 +55,14 @@ if ($localCandidates.Count -gt 0) {
 # 阶段 1: 基于契约的静态发现与元数据提取 (Plan - Zero-Cost AST Introspection)
 # ==============================================================================
 $DiscoveredApps = [ordered]@{}
-$scriptFiles = Get-ChildItem -Path $AppsDir -Directory |
-    Where-Object { $_.Name -notin @('_shared', 'dev') } |
-    ForEach-Object {
-        $entry = Join-Path $_.FullName "$($_.Name).ps1"
-        if (Test-Path -Path $entry -PathType Leaf) { Get-Item -Path $entry }
-    } |
-    Sort-Object Name
+$scriptFiles = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+foreach ($dir in (Get-ChildItem -Path $AppsDir -Directory | Where-Object { $_.Name -notin @('_shared', 'dev') } | Sort-Object Name)) {
+    $entry = Join-Path $dir.FullName "$($dir.Name).ps1"
+    if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) {
+        throw "应用目录 [$($dir.Name)] 缺少受控入口脚本: [$($dir.Name).ps1] ($($dir.FullName))。"
+    }
+    $scriptFiles.Add((Get-Item -LiteralPath $entry))
+}
 
 foreach ($file in $scriptFiles) {
     $appId = $file.BaseName.ToLower()
@@ -104,8 +73,7 @@ foreach ($file in $scriptFiles) {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
 
     if ($errors -and $errors.Count -gt 0) {
-        Write-Warning "子脚本 [$($file.Name)] 存在语法解析错误，跳过该项。"
-        continue
+        throw "子脚本 [$($file.Name)] 存在语法解析错误，已阻断加载: $($errors[0].Message)"
     }
 
     # 从注释 Token 中高精度提取 .SYNOPSIS 首行作为展示名称
@@ -121,16 +89,15 @@ foreach ($file in $scriptFiles) {
         }
     }
 
-    # 校验生命周期核心参数契约支持度 (-Action)
+    # 校验生命周期核心参数契约支持度 (必须声明 -Action 且不得包含 -Yes)
     $paramNames = @()
     if ($ast.ParamBlock -and $ast.ParamBlock.Parameters) {
         $paramNames = @($ast.ParamBlock.Parameters.Name.VariablePath.UserPath)
     }
 
-    $hasStandardContract = ($paramNames -contains "Action")
+    $hasStandardContract = ($paramNames -ccontains "Action") -and ($paramNames -notcontains "Yes")
     if (-not $hasStandardContract) {
-        Write-Warning "子脚本 [$($file.Name)] 未实现生命周期参数契约 (-Action)，已自动过滤。"
-        continue
+        throw "子脚本 [$($file.Name)] 未实现生命周期参数契约 (须声明 -Action 且不得包含 -Yes)。"
     }
 
     $DiscoveredApps[$appId] = [PSCustomObject]@{
@@ -158,7 +125,7 @@ if ($allAppIds.Count -eq 0) {
 }
 
 # ==============================================================================
-# 辅助函数：严格精确应用标识校验 (Exact Match Only)
+# 辅助函数：严格精确应用标识校验 (Exact Match Only, Case-Sensitive)
 # ==============================================================================
 function Resolve-AppId {
     param(
@@ -166,14 +133,14 @@ function Resolve-AppId {
         [string[]]$AvailableIds
     )
 
-    $key = $InputKey.Trim().ToLower()
+    $key = $InputKey.Trim()
     if ([string]::IsNullOrWhiteSpace($key)) { return $null }
 
-    if ($AvailableIds -contains $key) {
+    if ($AvailableIds -ccontains $key) {
         return $key
     }
 
-    throw "未找到匹配标识 [-Apps $InputKey] 的受控应用。当前可用应用: [$($AvailableIds -join ', ')]。"
+    throw "未找到匹配标识 [-Apps $InputKey] 的受控应用（严格区分大小写）。当前可用应用: [$($AvailableIds -join ', ')]。"
 }
 
 # ==============================================================================
@@ -200,18 +167,29 @@ $StatusBoard | Format-Table -AutoSize
 $selectedIds = [System.Collections.Generic.List[string]]::new()
 
 # 1. 判定目标应用范围
-if ($null -ne $Apps -and $Apps.Count -gt 0) {
+if ($PSBoundParameters.ContainsKey('Apps')) {
     $rawKeys = [System.Collections.Generic.List[string]]::new()
-    foreach ($entry in $Apps) {
-        if (-not [string]::IsNullOrWhiteSpace($entry)) {
-            foreach ($sub in $entry.Split(',')) {
-                $trimmed = $sub.Trim()
-                if ($trimmed) { $rawKeys.Add($trimmed) }
+    foreach ($entry in @($Apps)) {
+        if ([string]::IsNullOrWhiteSpace($entry)) {
+            throw "参数 -Apps 包含空标识；请提供有效应用标识或 'all'。"
+        }
+        foreach ($sub in $entry.Split(',')) {
+            $trimmed = $sub.Trim()
+            if ([string]::IsNullOrWhiteSpace($trimmed)) {
+                throw "参数 -Apps 包含空分隔项: [$entry]；请修正应用列表。"
             }
+            $rawKeys.Add($trimmed)
         }
     }
 
-    if ($rawKeys -contains "all" -or $rawKeys -contains "*") {
+    if ($rawKeys.Count -eq 0) {
+        throw "参数 -Apps 不能为空；请提供有效应用标识或 'all'。"
+    }
+
+    if ($rawKeys -ccontains "all" -or $rawKeys -ccontains "*") {
+        if ($rawKeys.Count -gt 1) {
+            throw "参数 -Apps 中的 'all'/'*' 不得与其他应用标识混用: [$($rawKeys -join ', ')]。"
+        }
         foreach ($k in $allAppIds) { $selectedIds.Add([string]$k) }
     } else {
         foreach ($s in $rawKeys) {
@@ -223,8 +201,8 @@ if ($null -ne $Apps -and $Apps.Count -gt 0) {
     }
 }
 
-if ($selectedIds.Count -eq 0 -and -not $Yes) {
-    Write-Host "→ 请选择要纳入本次编排的应用:" -ForegroundColor Cyan
+if ($selectedIds.Count -eq 0) {
+    Write-Host "↵ 请选择要纳入本次编排的应用:" -ForegroundColor Cyan
     Write-Host "   - 输入序号多选 (例如: 1,3)" -ForegroundColor Gray
     Write-Host "   - 输入 'A' 或 'all' 选中全量应用" -ForegroundColor Gray
     Write-Host "   - 输入 'Q' 退出`n" -ForegroundColor Gray
@@ -238,55 +216,56 @@ if ($selectedIds.Count -eq 0 -and -not $Yes) {
     } else {
         $indices = @($inputChoice.Split(',') | ForEach-Object { $_.Trim() })
         foreach ($idxStr in $indices) {
-            if ($idxStr -match '^\d+$') {
-                $idx = [int]$idxStr
-                if ($idx -ge 1 -and $idx -le $allAppIds.Count) {
-                    $picked = $allAppIds[$idx - 1]
-                    if (-not $selectedIds.Contains($picked)) {
-                        $selectedIds.Add($picked)
-                    }
-                }
+            if ([string]::IsNullOrWhiteSpace($idxStr) -or $idxStr -notmatch '^\d+$') {
+                throw "无效的应用选择输入 [$idxStr]；请输入有效序号、A/all 或 Q。"
+            }
+            $idx = [int]$idxStr
+            if ($idx -lt 1 -or $idx -gt $allAppIds.Count) {
+                throw "应用序号 [$idx] 超出范围 (1..$($allAppIds.Count))。"
+            }
+            $picked = $allAppIds[$idx - 1]
+            if (-not $selectedIds.Contains($picked)) {
+                $selectedIds.Add($picked)
             }
         }
     }
-} elseif ($selectedIds.Count -eq 0) {
-    foreach ($k in $allAppIds) { $selectedIds.Add([string]$k) }
 }
 
 if ($selectedIds.Count -eq 0) {
-    Write-Warning "未选定任何有效应用，编排器退出。"
-    return
+    throw "未选定任何有效应用，编排器阻断退出。"
 }
 
 # 2. 判定生命周期操作模式
-if ([string]::IsNullOrWhiteSpace($Action) -and -not $Yes) {
-    Write-Host "`n→ 请选择生命周期模式:" -ForegroundColor Cyan
+if ([string]::IsNullOrWhiteSpace($Action)) {
+    Write-Host "`n↵ 请选择生命周期模式:" -ForegroundColor Cyan
     Write-Host "  [1] 增量对齐受控基线 (Sync)     - 推荐：缺失/版本漂移则装、偏离则修，保留用户数据" -ForegroundColor White
     Write-Host "  [2] 状态体检只读巡检 (Check)    - 只读比对受控属性 Diff，零写入安全退出" -ForegroundColor Green
-    Write-Host "  [3] 清洁卸载退役 (Uninstall)    - 调用固定提供者退役本体并清理声明残留 (默认保留数据)" -ForegroundColor Yellow
+    Write-Host "  [3] 清洁卸载退役 (Uninstall)    - 调用固定提供者退役本体并清理声明残留 (保留保护数据并输出手动清残命令)" -ForegroundColor Yellow
     Write-Host "  [Q] 退出编排器`n" -ForegroundColor Gray
 
     $modeChoice = Read-Host "选择操作模式 [默认: 1 (Sync 增量对齐)]"
-    if ($modeChoice.Trim().ToUpper() -eq "Q") {
+    $trimmedMode = $modeChoice.Trim()
+    if ($trimmedMode.ToUpper() -eq "Q") {
         Write-Host "操作已由用户取消，安全退出。`n" -ForegroundColor Yellow
         return
     }
-    $Action = switch ($modeChoice.Trim()) {
+    $Action = switch -Exact ($trimmedMode) {
+        ""  { "Sync" }
+        "1" { "Sync" }
         "2" { "Check" }
         "3" { "Uninstall" }
-        default { "Sync" }
+        default { throw "无效的操作模式输入 [$modeChoice]；请输入 1、2、3、Q 或直接回车。" }
     }
-} elseif ([string]::IsNullOrWhiteSpace($Action)) {
-    $Action = "Sync"
 }
 
 # BCU 自身由 Scoop 退役；仅调整调度顺序，不在门面探测应用状态。
+# 仅前序卸载抛出异常时自动保留 BCU；用户在前序应用主动拒绝确认不视为失败，由 BCU 自身交互确认决定去留。
 if ($Action -eq 'Uninstall' -and $selectedIds.Contains('bulk-crap-uninstaller')) {
     [void]$selectedIds.Remove('bulk-crap-uninstaller')
     $selectedIds.Add('bulk-crap-uninstaller')
 }
 
-Write-Host "`n○ 编排目标: [ $($selectedIds -join ', ') ] | 执行模式: [ $Action ]`n" -ForegroundColor Green
+Write-Host "`n∘ 编排目标: [ $($selectedIds -join ', ') ] | 执行模式: [ $Action ]`n" -ForegroundColor Green
 
 # ==============================================================================
 # 阶段 3: 单向流水线调度 (Apply)
@@ -296,17 +275,16 @@ $hasModuleFailure = $false
 
 foreach ($key in $selectedIds) {
     if ($Action -eq 'Uninstall' -and $key -ceq 'bulk-crap-uninstaller' -and $hasModuleFailure) {
-        Write-Warning '前序应用卸载失败或未完成，保留 BCU 管理工具；请处理后单独退役。'
+        Write-Warning '前序应用卸载抛出异常，保留 BCU 管理工具；请处理后单独退役。'
         continue
     }
     $app = $DiscoveredApps[$key]
     Write-Host "`n════════════════════════════════════════════════════════════════════" -ForegroundColor DarkCyan
-    Write-Host "▶ 正在调度应用子系统: $($app.Name) [$($app.Id)]" -ForegroundColor Cyan
+    Write-Host "↦ 正在调度应用子系统: $($app.Name) [$($app.Id)]" -ForegroundColor Cyan
     Write-Host "════════════════════════════════════════════════════════════════════" -ForegroundColor DarkCyan
 
     try {
         $splat = @{ Action = $Action }
-        if ($Yes) { $splat["Yes"] = $true }
         & $app.FullName @splat 6>&1 | ForEach-Object {
             if ($_ -is [Management.Automation.InformationRecord]) {
                 if ($_.Tags -contains 'HumanHandoff') {
@@ -333,7 +311,7 @@ foreach ($key in $selectedIds) {
 # 阶段 4: 仅汇集子脚本明确交付的人类待办
 # ==============================================================================
 if ($humanHints.Count -gt 0) {
-    Write-Host "`n→ [人类待办] 以下提示由对应子脚本交付，不表示执行成功或基线合规：" -ForegroundColor Cyan
+    Write-Host "`n↳ [人类待办] 以下提示由对应子脚本交付，不表示执行成功或基线合规：" -ForegroundColor Cyan
     $seenHints = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($hint in $humanHints) {
         if ($seenHints.Add("$($hint.Source)`n$($hint.Message)")) {

@@ -2,53 +2,18 @@
 <#
 .SYNOPSIS
     交互体验与系统外壳视觉裁剪基线
-
 .DESCRIPTION
-    Windows 11 外壳交互纯净化、小组件切断、任务栏轻量化与资源管理器极简基准模块。
-    1. 专为 PowerShell 7+ (pwsh) 编写，遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)。
-    2. 资源管理器默认打开“此电脑”，全景显示已知文件扩展名、隐藏文件与完整物理路径。
-    3. 恢复 Windows 10 经典完整右键上下文菜单并极净化桌面空白处右键项，新建快捷方式免除「- 快捷方式」文本后缀。
-    4. 剥离任务栏小组件 (Widgets) 资讯流、Teams 聊天、任务视图与 Copilot 图标，系统时钟显示秒数。
-    5. 资源管理器切断服务商横幅广告通知，切断快速访问常用文件夹与最近文件记录。
-    6. 禁用连按 5 次 Shift 触发粘滞键与筛选键劫持，关闭鼠标指针加速度并锁定 1:1 纯线性位移。
-    7. 将当前聚焦背景改为静态图片并隐藏遗留的「了解此图片」桌面图标，跳过锁屏壁纸画幅直达登录框，切断锁屏热点建议与开始菜单推荐项目。
-    8. 禁用 USB 移动介质自动播放 (AutoPlay) 阻断蠕虫自启传播。
-    9. 解除耳机音量 37% 限制警告弹窗 (VolumeLimiter)。
-    10. 卸载并策略阻断 OneDrive，剥离资源管理器侧边栏驻留。
-    11. 剥离资源管理器图库 (Gallery) 侧边栏树节点驻留。
-    12. 从左侧导航窗格隐藏网络 (Network) 网上邻居图标。
-    13. 从左侧导航窗格隐藏小房子主页与用户个人主文件夹，直达此电脑。
-    14. 用户主目录媒体与遗留已知文件夹沙盒化受保护隐藏 (Searches/Links/Contacts 等 +h +s)。
-    15. 开始菜单辅助功能目录及其快捷方式沙盒化受保护隐藏 (Accessibility +h +s)。
-    16. 开始菜单冗余维护目录与快捷方式沙盒化受保护隐藏 (Weasel/Office 工具/文件资源管理器/Steam 客服/7-Zip 帮助/Git CMD/Git GUI +h +s)。
-    17. 维护原生 US 键盘输入配置，不添加系统自带输入法。
-    18. 固化短时间与长时间为标准 24 小时制 (HH:mm / HH:mm:ss)。
-
+    收敛任务栏/小组件（以 AllowNewsAndInterests=0 为写入权威）、资源管理器显示与快速访问清理、
+    已知文件夹与开始菜单辅助功能/冗余快捷方式受保护隐藏（+h +s）、桌面系统图标与右键菜单修剪、
+    原生 US 键盘与 24 小时制时间格式。
 .PARAMETER Action
-    操作模式:
-    - Sync  : 增量收敛加固 (默认，仅修复实机偏离项，保持合规项不动)
-    - Check : 状态体检巡检 (只读诊断受控属性对比，零写入安全退出)
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行单向收敛。
-
-.EXAMPLE
-    # 只读体检巡检
-    pwsh -File .\desktop\os\modules\shell.ps1 -Action Check
-
-    # 交互式检查与加固
-    pwsh -File .\desktop\os\modules\shell.ps1
-
-    # 无交互一键全量对齐
-    pwsh -File .\desktop\os\modules\shell.ps1 -Yes
+    操作模式：Sync（默认）、Check（只读）。
 #>
 
 [CmdletBinding()]
 param(
     [ValidateSet("Sync", "Check")]
-    [string]$Action = "Sync",
-
-    [switch]$Yes
+    [string]$Action = "Sync"
 )
 
 $ErrorActionPreference = "Stop"
@@ -56,20 +21,18 @@ $ErrorActionPreference = "Stop"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】此脚本针对 PowerShell 7 (pwsh) 现代运行时深度定制，严禁在 Windows PowerShell 5.1 下执行！"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
     throw "【权限错误】此脚本必须以管理员身份运行！请右键 pwsh 选择 [以管理员身份运行] 后重新执行。"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$consoleUser] 不一致！为防配置污染，请直接在桌面登录用户会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 # ==============================================================================
@@ -123,6 +86,14 @@ function Test-RegDword {
     return (Get-RegVal $Path $Name) -eq "$ExpectedValue" -and (Get-RegKind $Path $Name) -eq 'DWord'
 }
 
+function Format-RegDwordActual {
+    param([string]$Path, [string]$Name, [int]$ExpectedValue)
+    $val = Get-RegVal $Path $Name
+    $kind = Get-RegKind $Path $Name
+    if ($val -eq "$ExpectedValue" -and $kind -ne 'DWord') { return "$val ($kind)" }
+    return $val
+}
+
 $OneDriveUninstallKeys = @(
     'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OneDriveSetup.exe',
     'HKCU:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\OneDriveSetup.exe',
@@ -166,7 +137,8 @@ function Get-OneDriveInventory {
         Processes = @(Get-Process -ErrorAction Stop | Where-Object ProcessName -eq 'OneDrive')
         Pinned = @($OneDriveNamespaceKeys | Where-Object {
             $value = Get-RegVal $_ 'System.IsPinnedToNameSpaceTree'
-            $value -notin @('<未配置>', '0')
+            $kind = Get-RegKind $_ 'System.IsPinnedToNameSpaceTree'
+            -not ($value -eq '<未配置>' -or ($value -eq '0' -and $kind -eq 'DWord'))
         })
         EmptyDirs = @($emptyDirs)
         NonEmptyDirs = @($nonEmptyDirs)
@@ -288,8 +260,8 @@ $Rules = @(
         Purpose = "按 Win+E 打开文件资源管理器时，默认直达磁盘驱动器根大盘，跳过快速访问卡片"
         Impact  = "打开资源管理器不再自动呈现频繁访问的常用文件夹与最近文件列表"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "LaunchTo"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "LaunchTo" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "LaunchTo" 1) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "LaunchTo" 1
@@ -301,8 +273,8 @@ $Rules = @(
         Purpose = "始终透传呈现 .ps1, .exe, .sh, .txt 等所有真实文件后缀名，避免伪装双扩展名欺骗"
         Impact  = "重命名文件时必须保留原后缀名，若误删后缀可能导致双击无法自动识别关联程序"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "HideFileExt"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "HideFileExt" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "HideFileExt" 0) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "HideFileExt" 0
@@ -314,8 +286,8 @@ $Rules = @(
         Purpose = "直接在资源管理器中半透明呈现 .git, .config, .vscode 等隐藏开发配置文件"
         Impact  = "普通系统文件夹下会看到半透明的隐藏系统属性文件（如 desktop.ini），请勿误删"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Hidden"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "Hidden" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "Hidden" 1) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Hidden" 1
@@ -327,8 +299,8 @@ $Rules = @(
         Purpose = "开启「在单独的进程中打开文件夹窗口」，每个资源管理器窗口运行于独立进程，降低单个窗口卡死影响桌面宿主的概率"
         Impact  = "每个文件夹窗口占用约数十 MB 独立进程内存，显著提升系统外壳容灾防崩能力"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "SeparateProcess"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "SeparateProcess" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "SeparateProcess" 1) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "SeparateProcess" 1
@@ -340,8 +312,8 @@ $Rules = @(
         Purpose = "窗口拖拽至屏幕边缘触发贴靠分屏时，不再强制弹窗推荐其余未分屏窗口，保持桌面极简专注"
         Impact  = "贴靠后屏幕另一侧不会自动展示候选窗口大图，需手动点击选择目标窗口"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "SnapAssist"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "SnapAssist" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "SnapAssist" 0) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "SnapAssist" 0
@@ -353,8 +325,8 @@ $Rules = @(
         Purpose = "在文件资源管理器顶部标题栏始终呈现当前文件夹完整路径，方便快速确认工作区层级"
         Impact  = "顶部标题栏文本变长，在多窗口窄屏并排时路径过长可能部分截断"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState" "FullPath"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState"
+            return @{ Actual = (Format-RegDwordActual $key "FullPath" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "FullPath" 1) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState" "FullPath" 1
@@ -366,8 +338,8 @@ $Rules = @(
         Purpose = "切断文件资源管理器顶部可能弹出的 OneDrive 与 Microsoft 365 订阅促销与横幅广告推送"
         Impact  = "资源管理器顶部不再呈现云同步营销提示"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowSyncProviderNotifications"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "ShowSyncProviderNotifications" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "ShowSyncProviderNotifications" 0) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowSyncProviderNotifications" 0
@@ -408,14 +380,16 @@ $Rules = @(
         Impact  = "文件资源管理器「主页」不再自动陈列常用目录与近期文档历史"
         Check   = {
             $exp = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer"
-            $frequent = Get-RegVal $exp "ShowFrequent"
-            $recent = Get-RegVal $exp "ShowRecent"
-            $cloud = Get-RegVal $exp "ShowCloudFilesInQuickAccess"
-            $isPass = ($frequent -eq "0" -and $recent -eq "0" -and $cloud -eq "0")
+            $frequentOk = Test-RegDword $exp "ShowFrequent" 0
+            $recentOk = Test-RegDword $exp "ShowRecent" 0
+            $cloudOk = Test-RegDword $exp "ShowCloudFilesInQuickAccess" 0
+            $frequent = Format-RegDwordActual $exp "ShowFrequent" 0
+            $recent = Format-RegDwordActual $exp "ShowRecent" 0
+            $cloud = Format-RegDwordActual $exp "ShowCloudFilesInQuickAccess" 0
             return @{
                 Actual      = "Frequent=$frequent, Recent=$recent, Cloud=$cloud"
                 Expected    = "Frequent=0, Recent=0, Cloud=0"
-                IsCompliant = $isPass
+                IsCompliant = ($frequentOk -and $recentOk -and $cloudOk)
             }
         }
         Apply   = {
@@ -431,8 +405,8 @@ $Rules = @(
         Purpose = "任务栏右下角系统时钟精确呈现时:分:秒，方便毫秒级排障、时间审计与工作节拍把控"
         Impact  = "任务栏时钟每秒刷新一次，对极低功耗待机设备略微增加极微小唤醒开销（正常使用可忽略）"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowSecondsInSystemClock"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "ShowSecondsInSystemClock" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "ShowSecondsInSystemClock" 1) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowSecondsInSystemClock" 1
@@ -444,8 +418,8 @@ $Rules = @(
         Purpose = "从任务栏剥离常驻的任务视图图标，释放任务栏紧凑空间"
         Impact  = "任务栏不再显示多任务切换图标，多桌面切换可通过原生快捷键 Win+Tab 或 Win+Ctrl+左/右 调度"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowTaskViewButton"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "ShowTaskViewButton" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "ShowTaskViewButton" 0) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowTaskViewButton" 0
@@ -457,8 +431,8 @@ $Rules = @(
         Purpose = "从任务栏剥离常驻的 Copilot AI 悬浮按钮，净化桌面任务栏空间"
         Impact  = "任务栏右侧或托盘旁不再显示 Copilot 入口图标"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowCopilotButton"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "ShowCopilotButton" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "ShowCopilotButton" 0) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "ShowCopilotButton" 0
@@ -470,8 +444,8 @@ $Rules = @(
         Purpose = "从任务栏剥离内置的个人版 Microsoft Teams 聊天快速图标"
         Impact  = "任务栏快捷托盘不再显示个人 Teams 聊天入口（企业版 Teams 独立客户端完全不受影响）"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarMn"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "TaskbarMn" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "TaskbarMn" 0) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarMn" 0
@@ -483,25 +457,18 @@ $Rules = @(
         Purpose = "从组策略层切断新闻资讯流后台通道并移除任务栏小组件悬浮图标，释放桌面注意力与网络带宽"
         Impact  = "任务栏左侧不再呈现小组件天气与温度提示，鼠标悬停不再弹出新闻画板，系统中所有本地账户均生效"
         Check   = {
-            $dsh = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests"
+            $dshKey = "HKLM:\SOFTWARE\Policies\Microsoft\Dsh"
+            $dsh = Format-RegDwordActual $dshKey "AllowNewsAndInterests" 0
             $da  = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarDa"
-            $isPass = ($dsh -eq "0" -and $da -in @("0", "<未配置>"))
+            $isPass = (Test-RegDword $dshKey "AllowNewsAndInterests" 0)
             return @{
-                Actual      = "AllowNewsAndInterests=$dsh, TaskbarDa=$da"
-                Expected    = "AllowNewsAndInterests=0, TaskbarDa=0 或 <未配置>"
+                Actual      = "AllowNewsAndInterests=$dsh (只读参考 TaskbarDa=$da)"
+                Expected    = "AllowNewsAndInterests=0 (计算机组策略权威)"
                 IsCompliant = $isPass
             }
         }
         Apply   = {
             Set-RegDword "HKLM:\SOFTWARE\Policies\Microsoft\Dsh" "AllowNewsAndInterests" 0
-            $da = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarDa"
-            if ($da -ne "0" -and $da -ne "<未配置>") {
-                try {
-                    Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "TaskbarDa" 0
-                } catch [UnauthorizedAccessException] {
-                    Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData "任务栏 TaskbarDa 受到系统 UCPD 内核防篡改保护；组策略已全局阻断小组件生效。"
-                }
-            }
         }
     },
     [PSCustomObject]@{
@@ -540,7 +507,7 @@ $Rules = @(
             $verbs = @("Display", "Personalize", ".SpotlightNextImage", ".SpotlightLearnMore")
             $missingVerbs = @(foreach ($v in $verbs) {
                 $p = "HKCU:\Software\Classes\DesktopBackground\Shell\$v"
-                if ((Get-RegKind $p "ProgrammaticAccessOnly") -ne "String") { $v }
+                if ((Get-RegKind $p "ProgrammaticAccessOnly") -cne "String" -or (Get-RegVal $p "ProgrammaticAccessOnly") -cne "") { $v }
             })
 
             $isCompliant = (-not $hasNv) -and (-not $hasSlide) -and ($missingVerbs.Count -eq 0)
@@ -571,9 +538,10 @@ $Rules = @(
             $verbs = @("Display", "Personalize", ".SpotlightNextImage", ".SpotlightLearnMore")
             foreach ($v in $verbs) {
                 $p = "HKCU:\Software\Classes\DesktopBackground\Shell\$v"
+                if ((Get-RegKind $p "ProgrammaticAccessOnly") -ceq "String" -and (Get-RegVal $p "ProgrammaticAccessOnly") -ceq "") { continue }
                 Ensure-RegKey $p
                 Set-ItemProperty -Path $p -Name "ProgrammaticAccessOnly" -Type String -Value "" -Force -ErrorAction Stop
-                if ((Get-RegKind $p "ProgrammaticAccessOnly") -ne "String") {
+                if ((Get-RegKind $p "ProgrammaticAccessOnly") -cne "String" -or (Get-RegVal $p "ProgrammaticAccessOnly") -cne "") {
                     throw "写入 ProgrammaticAccessOnly 失败：$p"
                 }
             }
@@ -737,14 +705,16 @@ $Rules = @(
         Impact  = "轻触任意键直接进入凭据输入界面；关闭锁屏界面相机快捷入口，消除闲置时的相册索引与磁盘 I/O 唤醒开销"
         Check   = {
             $pol = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization"
-            $nls = Get-RegVal $pol "NoLockScreen"
-            $cam = Get-RegVal $pol "NoLockScreenCamera"
-            $slide = Get-RegVal $pol "NoLockScreenSlideshow"
-            $isPass = ($nls -eq "1" -and $cam -eq "1" -and $slide -eq "1")
+            $nlsOk = Test-RegDword $pol "NoLockScreen" 1
+            $camOk = Test-RegDword $pol "NoLockScreenCamera" 1
+            $slideOk = Test-RegDword $pol "NoLockScreenSlideshow" 1
+            $nls = Format-RegDwordActual $pol "NoLockScreen" 1
+            $cam = Format-RegDwordActual $pol "NoLockScreenCamera" 1
+            $slide = Format-RegDwordActual $pol "NoLockScreenSlideshow" 1
             return @{
                 Actual      = "NoLockScreen=$nls, NoCamera=$cam, NoSlideshow=$slide"
                 Expected    = "NoLockScreen=1, NoCamera=1, NoSlideshow=1"
-                IsCompliant = $isPass
+                IsCompliant = ($nlsOk -and $camOk -and $slideOk)
             }
         }
         Apply   = {
@@ -761,14 +731,16 @@ $Rules = @(
         Impact  = "锁屏时不再从必应下载动态新图片，不再显示「喜欢当前图片吗？」或壁纸地理位置的交互热点小图标"
         Check   = {
             $cdm = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
-            $r1 = Get-RegVal $cdm "RotatingLockScreenEnabled"
-            $r2 = Get-RegVal $cdm "RotatingLockScreenOverlayEnabled"
-            $r3 = Get-RegVal $cdm "SubscribedContent-338387Enabled"
-            $isPass = ($r1 -eq "0" -and $r2 -eq "0" -and $r3 -eq "0")
+            $r1Ok = Test-RegDword $cdm "RotatingLockScreenEnabled" 0
+            $r2Ok = Test-RegDword $cdm "RotatingLockScreenOverlayEnabled" 0
+            $r3Ok = Test-RegDword $cdm "SubscribedContent-338387Enabled" 0
+            $r1 = Format-RegDwordActual $cdm "RotatingLockScreenEnabled" 0
+            $r2 = Format-RegDwordActual $cdm "RotatingLockScreenOverlayEnabled" 0
+            $r3 = Format-RegDwordActual $cdm "SubscribedContent-338387Enabled" 0
             return @{
                 Actual      = "RotatingEnabled=$r1, OverlayEnabled=$r2, Subscribed338387=$r3"
                 Expected    = "RotatingEnabled=0, OverlayEnabled=0, Subscribed338387=0"
-                IsCompliant = $isPass
+                IsCompliant = ($r1Ok -and $r2Ok -and $r3Ok)
             }
         }
         Apply   = {
@@ -784,8 +756,8 @@ $Rules = @(
         Purpose = "收缩开始菜单下半部分推荐区块，关闭最近访问文档历史，保护隐私"
         Impact  = "开始菜单推荐区域不再列出刚刚编辑过的 Office 文档或下载的文件"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackDocs"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "Start_TrackDocs" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "Start_TrackDocs" 0) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackDocs" 0
@@ -797,8 +769,8 @@ $Rules = @(
         Purpose = "将 Windows 11 开始菜单布局调整为「更多固定项」，大幅压缩下半部分无用的推荐项目区域，增加应用固定格位"
         Impact  = "开始菜单顶部展示更多图标，下半部「推荐的项目」高度压缩至仅留单行"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_Layout"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "Start_Layout" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "Start_Layout" 1) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_Layout" 1
@@ -810,8 +782,8 @@ $Rules = @(
         Purpose = "切断最常使用程序的自动统计与展示，保持开始菜单纯净"
         Impact  = "开始菜单应用列表顶部不再高亮展示「最常用」的应用程序分组"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackProgs"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "Start_TrackProgs" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "Start_TrackProgs" 0) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_TrackProgs" 0
@@ -823,8 +795,8 @@ $Rules = @(
         Purpose = "切断开始菜单左下角用户头像上弹出的微软账户设置、OneDrive 备份与 Microsoft 365 营销红点气泡"
         Impact  = "用户头像不再展示推销性质的提示小圆点，保持开始菜单纯净无干扰"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_AccountNotifications"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+            return @{ Actual = (Format-RegDwordActual $key "Start_AccountNotifications" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "Start_AccountNotifications" 0) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" "Start_AccountNotifications" 0
@@ -836,8 +808,8 @@ $Rules = @(
         Purpose = "组策略级移除开始菜单所有应用列表顶部的「最近添加」临时分组，消除装机与工具升级后的列表抖动"
         Impact  = "新安装的应用程序直接按字母排序并入应用列表，不再在顶栏生成额外的高亮推介区域"
         Check   = {
-            $val = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "HideRecentlyAddedApps"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer"
+            return @{ Actual = (Format-RegDwordActual $key "HideRecentlyAddedApps" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "HideRecentlyAddedApps" 1) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "HideRecentlyAddedApps" 1
@@ -851,14 +823,16 @@ $Rules = @(
         Check   = {
             $pol = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer"
             $adv = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
-            $pSites = Get-RegVal $pol "HideRecommendedPersonalizedSites"
-            $pSec = Get-RegVal $pol "HideRecommendedSection"
-            $iris = Get-RegVal $adv "Start_IrisRecommendations"
-            $isPass = ($pSites -eq "1" -and $pSec -eq "1" -and $iris -eq "0")
+            $pSitesOk = Test-RegDword $pol "HideRecommendedPersonalizedSites" 1
+            $pSecOk = Test-RegDword $pol "HideRecommendedSection" 1
+            $irisOk = Test-RegDword $adv "Start_IrisRecommendations" 0
+            $pSites = Format-RegDwordActual $pol "HideRecommendedPersonalizedSites" 1
+            $pSec = Format-RegDwordActual $pol "HideRecommendedSection" 1
+            $iris = Format-RegDwordActual $adv "Start_IrisRecommendations" 0
             return @{
                 Actual      = "Sites=$pSites, Section=$pSec, Iris=$iris"
                 Expected    = "Sites=1, Section=1, Iris=0"
-                IsCompliant = $isPass
+                IsCompliant = ($pSitesOk -and $pSecOk -and $irisOk)
             }
         }
         Apply   = {
@@ -882,6 +856,9 @@ $Rules = @(
             $unhidden = [System.Collections.Generic.List[string]]::new()
             foreach ($dir in $targetDirs) {
                 if (Test-Path -LiteralPath $dir) {
+                    if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+                        throw "辅助功能目标不是目录：$dir"
+                    }
                     $dirItem = Get-Item -LiteralPath $dir -Force -ErrorAction Stop
                     $isDirHidden = ($dirItem.Attributes.HasFlag([System.IO.FileAttributes]::Hidden) -and
                                     $dirItem.Attributes.HasFlag([System.IO.FileAttributes]::System))
@@ -907,23 +884,30 @@ $Rules = @(
                 (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Accessibility')
             )
 
+            $required = [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
             foreach ($dir in $targetDirs) {
                 if (Test-Path -LiteralPath $dir) {
+                    if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+                        throw "辅助功能目标不是目录：$dir"
+                    }
                     foreach ($child in Get-ChildItem -LiteralPath $dir -Recurse -Force -ErrorAction Stop) {
-                        $newChildAttrs = $child.Attributes -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
+                        if (($child.Attributes -band $required) -eq $required) { continue }
+                        $newChildAttrs = $child.Attributes -bor $required
                         [System.IO.File]::SetAttributes($child.FullName, $newChildAttrs)
                         $afterChild = Get-Item -LiteralPath $child.FullName -Force -ErrorAction Stop
-                        if (-not ($afterChild.Attributes.HasFlag([System.IO.FileAttributes]::Hidden) -and $afterChild.Attributes.HasFlag([System.IO.FileAttributes]::System))) {
+                        if (($afterChild.Attributes -band $required) -ne $required) {
                             throw "辅助功能项隐藏属性设置失败：$($child.FullName)"
                         }
                     }
 
                     $dirItem = Get-Item -LiteralPath $dir -Force -ErrorAction Stop
-                    $newDirAttrs = $dirItem.Attributes -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
-                    [System.IO.File]::SetAttributes($dir, $newDirAttrs)
-                    $afterDir = Get-Item -LiteralPath $dir -Force -ErrorAction Stop
-                    if (-not ($afterDir.Attributes.HasFlag([System.IO.FileAttributes]::Hidden) -and $afterDir.Attributes.HasFlag([System.IO.FileAttributes]::System))) {
-                        throw "辅助功能目录隐藏属性设置失败：$dir"
+                    if (($dirItem.Attributes -band $required) -ne $required) {
+                        $newDirAttrs = $dirItem.Attributes -bor $required
+                        [System.IO.File]::SetAttributes($dir, $newDirAttrs)
+                        $afterDir = Get-Item -LiteralPath $dir -Force -ErrorAction Stop
+                        if (($afterDir.Attributes -band $required) -ne $required) {
+                            throw "辅助功能目录隐藏属性设置失败：$dir"
+                        }
                     }
                 }
             }
@@ -1051,13 +1035,16 @@ $Rules = @(
         Purpose = "插入 U 盘与移动硬盘时不再静默弹出自动执行对话框，防范 U 盘蠕虫自动运行"
         Impact  = "插入 U 盘后需要手动点击打开文件资源管理器查看文件，系统不会主动弹窗询问操作"
         Check   = {
-            $a = Get-RegVal "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers" "DisableAutoplay"
-            $b = Get-RegVal "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" "NoDriveTypeAutoRun"
-            $isPass = ($a -eq "1" -and $b -eq "255")
+            $autoKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers"
+            $polKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+            $aOk = Test-RegDword $autoKey "DisableAutoplay" 1
+            $bOk = Test-RegDword $polKey "NoDriveTypeAutoRun" 255
+            $a = Format-RegDwordActual $autoKey "DisableAutoplay" 1
+            $b = Format-RegDwordActual $polKey "NoDriveTypeAutoRun" 255
             return @{
                 Actual      = "DisableAutoplay=$a, NoDriveTypeAutoRun=$b"
                 Expected    = "DisableAutoplay=1, NoDriveTypeAutoRun=255"
-                IsCompliant = $isPass
+                IsCompliant = ($aOk -and $bOk)
             }
         }
         Apply   = {
@@ -1071,8 +1058,8 @@ $Rules = @(
         Purpose = "接入耳机或音频设备拉大音量时解除音量限制，不再弹出听力保护提示弹窗"
         Impact  = "调大系统音量时系统不再自动截断，需注意音量控制"
         Check   = {
-            $val = Get-RegVal "HKLM:\SYSTEM\CurrentControlSet\Control\Audio" "VolumeLimiter"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKLM:\SYSTEM\CurrentControlSet\Control\Audio"
+            return @{ Actual = (Format-RegDwordActual $key "VolumeLimiter" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "VolumeLimiter" 0) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SYSTEM\CurrentControlSet\Control\Audio" "VolumeLimiter" 0
@@ -1085,11 +1072,13 @@ $Rules = @(
         Impact  = "同步停止；不下载云端占位文件、不迁移桌面文档；同步目录包含个人文件时完整保留，仅在为空（或仅含 desktop.ini）时清理"
         Check   = {
             $inventory = Get-OneDriveInventory
-            $policy = Get-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive' 'DisableFileSyncNGSC'
+            $policyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive'
+            $policy = Format-RegDwordActual $policyKey 'DisableFileSyncNGSC' 1
+            $policyOk = Test-RegDword $policyKey 'DisableFileSyncNGSC' 1
             $emptyCount = @(if ($inventory.EmptyDirs) { $inventory.EmptyDirs }).Count
             $actual = "登记=$($inventory.Registrations.Count), 本体=$($inventory.Executables.Count), 进程=$($inventory.Processes.Count), 导航项=$($inventory.Pinned.Count), 空目录=$emptyCount, 策略=$policy"
             $expected = '登记/本体/进程/导航项/空目录=0, DisableFileSyncNGSC=1'
-            $isPass = ($inventory.Registrations.Count + $inventory.Executables.Count + $inventory.Processes.Count + $inventory.Pinned.Count + $emptyCount -eq 0 -and $policy -eq '1')
+            $isPass = ($inventory.Registrations.Count + $inventory.Executables.Count + $inventory.Processes.Count + $inventory.Pinned.Count + $emptyCount -eq 0 -and $policyOk)
             return @{
                 Actual      = $actual
                 Expected    = $expected
@@ -1106,9 +1095,10 @@ $Rules = @(
         Check   = {
             $galleryClsid = "{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}"
             $clsidPath = "HKCU:\Software\Classes\CLSID\$galleryClsid"
-            $pinnedVal = Get-RegVal $clsidPath "System.IsPinnedToNameSpaceTree"
+            $pinnedVal = Format-RegDwordActual $clsidPath "System.IsPinnedToNameSpaceTree" 0
+            $pinnedOk = Test-RegDword $clsidPath "System.IsPinnedToNameSpaceTree" 0
             $desktop = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\$galleryClsid"
-            $isPass = (-not $desktop -and ($pinnedVal -eq "0"))
+            $isPass = (-not $desktop -and $pinnedOk)
             return @{ Actual = if ($isPass) { "已剥离 (Pinned=0)" } else { "未剥离/已驻留 (Pinned=$pinnedVal)" }; Expected = "Pinned=0, DesktopNameSpace=Absent"; IsCompliant = $isPass }
         }
         Apply   = {
@@ -1120,11 +1110,7 @@ $Rules = @(
             }
 
             $hkcuClsid = "HKCU:\Software\Classes\CLSID\$galleryClsid"
-            Ensure-RegKey $hkcuClsid
-            Set-ItemProperty -Path $hkcuClsid -Name "System.IsPinnedToNameSpaceTree" -Type DWord -Value 0 -Force
-            if ((Get-RegVal $hkcuClsid "System.IsPinnedToNameSpaceTree") -ne "0") {
-                throw "图库节点隐藏策略写入后校验失败：$hkcuClsid\System.IsPinnedToNameSpaceTree"
-            }
+            Set-RegDword $hkcuClsid "System.IsPinnedToNameSpaceTree" 0
         }
     },
     [PSCustomObject]@{
@@ -1136,8 +1122,8 @@ $Rules = @(
             $netGuid = "{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"
             $hklmNet = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\$netGuid"
             $hkcuNet = "HKCU:\Software\Classes\CLSID\$netGuid"
-            $hkcuPinned = Get-RegVal $hkcuNet "System.IsPinnedToNameSpaceTree"
-            $isPass = (-not $hklmNet -and ($hkcuPinned -eq "0"))
+            $hkcuPinnedOk = Test-RegDword $hkcuNet "System.IsPinnedToNameSpaceTree" 0
+            $isPass = (-not $hklmNet -and $hkcuPinnedOk)
             return @{ Actual = if ($isPass) { "已隐藏" } else { "未隐藏" }; Expected = "Pinned=0, DesktopNameSpace=Absent"; IsCompliant = $isPass }
         }
         Apply   = {
@@ -1149,11 +1135,7 @@ $Rules = @(
             }
 
             $hkcuNet = "HKCU:\Software\Classes\CLSID\$netGuid"
-            Ensure-RegKey $hkcuNet
-            Set-ItemProperty -Path $hkcuNet -Name "System.IsPinnedToNameSpaceTree" -Type DWord -Value 0 -Force
-            if ((Get-RegVal $hkcuNet "System.IsPinnedToNameSpaceTree") -ne "0") {
-                throw "网上邻居隐藏策略写入后校验失败：$hkcuNet\System.IsPinnedToNameSpaceTree"
-            }
+            Set-RegDword $hkcuNet "System.IsPinnedToNameSpaceTree" 0
         }
     },
     [PSCustomObject]@{
@@ -1167,10 +1149,10 @@ $Rules = @(
             $hklmHome = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\$homeGuid"
             $hklmUser = Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\$userGuid"
             $hkcuHome = "HKCU:\Software\Classes\CLSID\$homeGuid"
-            $hkcuHomePinned = Get-RegVal $hkcuHome "System.IsPinnedToNameSpaceTree"
             $hkcuUser = "HKCU:\Software\Classes\CLSID\$userGuid"
-            $hkcuUserPinned = Get-RegVal $hkcuUser "System.IsPinnedToNameSpaceTree"
-            $isPass = (-not $hklmHome -and -not $hklmUser -and ($hkcuHomePinned -eq "0") -and ($hkcuUserPinned -eq "0"))
+            $isPass = (-not $hklmHome -and -not $hklmUser -and
+                (Test-RegDword $hkcuHome "System.IsPinnedToNameSpaceTree" 0) -and
+                (Test-RegDword $hkcuUser "System.IsPinnedToNameSpaceTree" 0))
             return @{ Actual = if ($isPass) { "已隐藏" } else { "未隐藏" }; Expected = "Home=0, UserProfile=0"; IsCompliant = $isPass }
         }
         Apply   = {
@@ -1184,11 +1166,7 @@ $Rules = @(
                 }
 
                 $hkcuPath = "HKCU:\Software\Classes\CLSID\$g"
-                Ensure-RegKey $hkcuPath
-                Set-ItemProperty -Path $hkcuPath -Name "System.IsPinnedToNameSpaceTree" -Type DWord -Value 0 -Force
-                if ((Get-RegVal $hkcuPath "System.IsPinnedToNameSpaceTree") -ne "0") {
-                    throw "命名空间节点隐藏策略写入后校验失败：$hkcuPath\System.IsPinnedToNameSpaceTree"
-                }
+                Set-RegDword $hkcuPath "System.IsPinnedToNameSpaceTree" 0
             }
         }
     },
@@ -1203,6 +1181,9 @@ $Rules = @(
             foreach ($f in $targetFolders) {
                 $p = Join-Path $env:USERPROFILE $f
                 if (Test-Path -LiteralPath $p) {
+                    if (-not (Test-Path -LiteralPath $p -PathType Container)) {
+                        throw "已知文件夹目标不是目录：$p"
+                    }
                     $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop
                     $isSuperHidden = ($item.Attributes.HasFlag([System.IO.FileAttributes]::Hidden) -and
                                       $item.Attributes.HasFlag([System.IO.FileAttributes]::System))
@@ -1218,15 +1199,20 @@ $Rules = @(
         }
         Apply   = {
             $targetFolders = @("3D Objects", "Contacts", "Links", "Searches", "Favorites", "Saved Games", "Music", "Videos", "Pictures", "Recorded Calls")
+            $required = [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
 
             foreach ($f in $targetFolders) {
                 $p = Join-Path $env:USERPROFILE $f
                 if (Test-Path -LiteralPath $p) {
+                    if (-not (Test-Path -LiteralPath $p -PathType Container)) {
+                        throw "已知文件夹目标不是目录：$p"
+                    }
                     $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop
-                    $newAttrs = $item.Attributes -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
+                    if (($item.Attributes -band $required) -eq $required) { continue }
+                    $newAttrs = $item.Attributes -bor $required
                     [System.IO.File]::SetAttributes($p, $newAttrs)
                     $after = Get-Item -LiteralPath $p -Force -ErrorAction Stop
-                    if (-not ($after.Attributes.HasFlag([System.IO.FileAttributes]::Hidden) -and $after.Attributes.HasFlag([System.IO.FileAttributes]::System))) {
+                    if (($after.Attributes -band $required) -ne $required) {
                         throw "已知文件夹隐藏属性设置失败：$p"
                     }
                 }
@@ -1236,8 +1222,8 @@ $Rules = @(
     [PSCustomObject]@{
         Id      = "explorer-unpin-stock-quickaccess-folders"
         Name    = "快速访问出厂预置文件夹穿透取消固定 (Unpin Documents/Pictures等)"
-        Purpose = "从文件资源管理器主页/快速访问中穿透取消固定系统出厂强塞的文档、图片、音乐、视频等大图标，仅保留桌面与下载等核心生产力工作区"
-        Impact  = "资源管理器「主页」顶部不再陈列庞大的出厂媒体文件夹图标，界面回归紧凑极简"
+        Purpose = "从文件资源管理器主页/快速访问中按已知文件夹物理路径精准取消固定出厂媒体文件夹，仅保留桌面与下载等核心工作区"
+        Impact  = "资源管理器「主页」顶部不再陈列指定出厂媒体文件夹；依赖 en-US/zh-CN 显示语言下的 Shell COM 取消固定动词，非此语言或调用未生效时报错并交付人工待办"
         Check   = {
             $shell = New-Object -ComObject Shell.Application
             try {
@@ -1246,18 +1232,28 @@ $Rules = @(
                     $qa = $shell.Namespace("shell:Quick Access")
                 }
                 if (-not $qa) {
-                    return @{ Actual = "无主页命名空间"; Expected = "无出厂媒体项固定"; IsCompliant = $true }
+                    throw "无法打开资源管理器快速访问/主页 COM 命名空间。"
                 }
 
-                $stockNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-                @("Documents", "文档", "Pictures", "图片", "Music", "音乐", "Videos", "视频", "3D Objects", "3D 对象") | ForEach-Object {
-                    [void]$stockNames.Add($_)
+                $targetPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                @(
+                    [Environment]::GetFolderPath('MyDocuments'),
+                    [Environment]::GetFolderPath('MyPictures'),
+                    [Environment]::GetFolderPath('MyMusic'),
+                    [Environment]::GetFolderPath('MyVideos'),
+                    (Join-Path $env:USERPROFILE '3D Objects')
+                ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
+                    [void]$targetPaths.Add(([IO.Path]::GetFullPath($_)).TrimEnd('\'))
                 }
 
                 $pinnedStock = [System.Collections.Generic.List[string]]::new()
                 foreach ($item in $qa.Items()) {
-                    if ($stockNames.Contains($item.Name)) {
-                        $pinnedStock.Add($item.Name)
+                    $itemPath = [string]$item.Path
+                    if (-not [string]::IsNullOrWhiteSpace($itemPath) -and [IO.Path]::IsPathFullyQualified($itemPath)) {
+                        $normPath = ([IO.Path]::GetFullPath($itemPath)).TrimEnd('\')
+                        if ($targetPaths.Contains($normPath)) {
+                            $pinnedStock.Add("$($item.Name) [$normPath]")
+                        }
                     }
                 }
 
@@ -1268,7 +1264,7 @@ $Rules = @(
                     IsCompliant = $isPass
                 }
             } finally {
-                [System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell) | Out-Null
+                if ($null -ne $shell -and [System.Runtime.InteropServices.Marshal]::IsComObject($shell)) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell) | Out-Null }
             }
         }
         Apply   = {
@@ -1278,14 +1274,27 @@ $Rules = @(
                 if (-not $qa -or $qa.Items().Count -eq 0) {
                     $qa = $shell.Namespace("shell:Quick Access")
                 }
-                if ($qa) {
-                    $stockNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-                    @("Documents", "文档", "Pictures", "图片", "Music", "音乐", "Videos", "视频", "3D Objects", "3D 对象") | ForEach-Object {
-                        [void]$stockNames.Add($_)
-                    }
+                if (-not $qa) {
+                    throw "无法打开资源管理器快速访问/主页 COM 命名空间。"
+                }
 
-                    foreach ($item in $qa.Items()) {
-                        if ($stockNames.Contains($item.Name)) {
+                $targetPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                @(
+                    [Environment]::GetFolderPath('MyDocuments'),
+                    [Environment]::GetFolderPath('MyPictures'),
+                    [Environment]::GetFolderPath('MyMusic'),
+                    [Environment]::GetFolderPath('MyVideos'),
+                    (Join-Path $env:USERPROFILE '3D Objects')
+                ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
+                    [void]$targetPaths.Add(([IO.Path]::GetFullPath($_)).TrimEnd('\'))
+                }
+
+                $missingVerbItems = [System.Collections.Generic.List[string]]::new()
+                foreach ($item in @($qa.Items())) {
+                    $itemPath = [string]$item.Path
+                    if (-not [string]::IsNullOrWhiteSpace($itemPath) -and [IO.Path]::IsPathFullyQualified($itemPath)) {
+                        $normPath = ([IO.Path]::GetFullPath($itemPath)).TrimEnd('\')
+                        if ($targetPaths.Contains($normPath)) {
                             $verbs = $item.Verbs()
                             $unpinned = $false
                             for ($i = 0; $i -lt $verbs.Count(); $i++) {
@@ -1298,13 +1307,38 @@ $Rules = @(
                                 }
                             }
                             if (-not $unpinned) {
-                                Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData "无法通过本地化上下文菜单自动取消固定快速访问项 [$($item.Name)]，请手动从资源管理器右键取消固定。"
+                                $missingVerbItems.Add("$($item.Name) [$normPath]")
+                                Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData "无法通过 en-US/zh-CN 本地化 COM 动词自动取消固定快速访问项 [$($item.Name)] ($normPath)，请在资源管理器右键手动取消固定。"
                             }
                         }
                     }
                 }
+
+                $remaining = [System.Collections.Generic.List[string]]::new()
+                $qaAfter = $shell.Namespace("shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}")
+                if (-not $qaAfter -or $qaAfter.Items().Count -eq 0) {
+                    $qaAfter = $shell.Namespace("shell:Quick Access")
+                }
+                if (-not $qaAfter) {
+                    throw "快速访问取消固定后无法重读 COM 命名空间。"
+                }
+                foreach ($item in @($qaAfter.Items())) {
+                    $itemPath = [string]$item.Path
+                    if (-not [string]::IsNullOrWhiteSpace($itemPath) -and [IO.Path]::IsPathFullyQualified($itemPath)) {
+                        $normPath = ([IO.Path]::GetFullPath($itemPath)).TrimEnd('\')
+                        if ($targetPaths.Contains($normPath)) {
+                            $remaining.Add("$($item.Name) [$normPath]")
+                        }
+                    }
+                }
+                if ($missingVerbItems.Count -gt 0 -or $remaining.Count -gt 0) {
+                    if ($remaining.Count -gt 0 -and $missingVerbItems.Count -eq 0) {
+                        Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData "快速访问项 [$($remaining -join ', ')] 调用取消固定后仍存在于列表，请在资源管理器右键手动取消固定。"
+                    }
+                    throw "快速访问取消固定未完全生效，仍存在项：$($remaining -join ', ')"
+                }
             } finally {
-                [System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell) | Out-Null
+                if ($null -ne $shell -and [System.Runtime.InteropServices.Marshal]::IsComObject($shell)) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell) | Out-Null }
             }
         }
     },
@@ -1376,7 +1410,7 @@ $Rules = @(
 # 阶段 1: Plan & Diff
 Write-Host "`n====================================================================" -ForegroundColor Cyan
 Write-Host "  交互体验与系统外壳视觉裁剪巡检 (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查")) -ForegroundColor DarkGray
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查" -f $Action) -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 $AuditBoard = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -1402,11 +1436,11 @@ foreach ($rule in $Rules) {
     $expectedStr = "$($res.Expected)"
 
     $AuditBoard.Add([PSCustomObject]@{
-        状态     = if ($isPass) { " ✔" } else { " ▲" }
+        状态     = if ($isPass) { " ✓" } else { " ◊" }
         规则     = $rule.Name
         实机     = $actualStr
         基线     = $expectedStr
-        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✔ 合规" } else { "✘ 偏离" }
+        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✓ 合规" } else { "✗ 偏离" }
     })
 
     if (-not $isPass -and -not $res.IsUnknown) {
@@ -1418,7 +1452,7 @@ foreach ($rule in $Rules) {
     }
 }
 
-Write-Host "`n▶ [巡检看板] 外壳交互原子受控属性审计清单:" -ForegroundColor Cyan
+Write-Host "`n↦ [巡检看板] 外壳交互原子受控属性审计清单:" -ForegroundColor Cyan
 $AuditBoard | Select-Object 状态, 规则, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
 
 if ($probeErrors.Count -gt 0) {
@@ -1427,44 +1461,42 @@ if ($probeErrors.Count -gt 0) {
 
 $driftCount = $PendingItems.Count
 if ($driftCount -eq 0) {
-    Write-Host "✔ [状态合规] 交互体验与系统外壳视觉基线全部合规，无需调整。`n" -ForegroundColor Green
+    Write-Host "✓ [状态合规] 交互体验与系统外壳视觉基线全部合规，无需调整。`n" -ForegroundColor Green
     return
 }
 
-Write-Host ("▲ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
+Write-Host ("◊ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
 
 if ($Action -eq "Check") {
-    Write-Host "○ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
+    Write-Host "∅ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
     return
 }
 
 # 阶段 2: Gate (Shift-Left: 目的与影响结构化直出)
-if (-not $Yes) {
-    Write-Host "`n▶ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
-    Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
-    $idx = 1
-    foreach ($p in $PendingItems) {
-        Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
-        Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
-        Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
-        Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
-        $idx++
-    }
+Write-Host "`n↦ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
+Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
+$idx = 1
+foreach ($p in $PendingItems) {
+    Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
+    Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
+    Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
+    Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
+    $idx++
+}
 
-    $gateInput = (Read-Host "`n确认对齐上述 $driftCount 项外壳视觉加固基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
-    if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
-    if ($gateInput -match '^[Qq]$') {
-        Write-Host "[-] 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
-        return
-    }
-    if ($gateInput -match '^[Nn]') {
-        Write-Host "[-] 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
-        return
-    }
+$gateInput = (Read-Host "`n确认对齐上述 $driftCount 项外壳视觉加固基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
+if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
+if ($gateInput -match '^[Qq]$') {
+    Write-Host "∅ 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
+    return
+}
+if ($gateInput -match '^[Nn]') {
+    Write-Host "∅ 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
+    return
 }
 
 # 阶段 3: Apply
-Write-Host "`n▶ 正在单向对齐系统外壳视觉基线..." -ForegroundColor Cyan
+Write-Host "`n↦ 正在单向对齐系统外壳视觉基线..." -ForegroundColor Cyan
 $appliedCount = 0
 $applyErrors = [Collections.Generic.List[string]]::new()
 
@@ -1487,6 +1519,6 @@ if ($applyErrors.Count -gt 0) {
 
 # 阶段 4: Report
 Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host ("  ✔ [外壳加固完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
+Write-Host ("  ✓ [外壳加固完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
 Write-Host "====================================================================`n" -ForegroundColor Green
 return

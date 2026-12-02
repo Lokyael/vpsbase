@@ -1,52 +1,15 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 <#
 .SYNOPSIS
     Steam 平台
-
 .DESCRIPTION
-    Steam 平台 (Windows) 自动化纯净安装、系统开机项管控与全局性能基线配置工具。
-    1. 专为 PowerShell 7+ (pwsh) 编写，运用现代 pwsh 语法与原生无 BOM UTF-8 输出。
-    2. 严格遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)：对系统注册表自启动项、全局 config.vdf 性能策略及用户偏好进行逐项比对，拒绝盲目覆盖。
-    3. 配置 Apply 确认 Steam 已退出后重读当前 VDF，基于最新内容合并；写入前复查进程、文件存在性及内容，检测到冲突即报错，不自动重试。不承诺检查与写入之间对外部进程的绝对互斥。
-    4. 系统自启动项精准管控：精准读写 HKCU Run 注册表，阻断开机常驻自启以释放冷启动负载。
-    5. 全局性能与网络基线对齐：
-       - 禁用局域网对等传输 (PeerContentServerMode=0)，消除后台上传、端口监听及组播泛洪；
-       - 禁用后台着色器预编译 (bShaderCacheBGProcessingEnabled=0)，避免电脑闲置时后台编译占用 CPU 资源；
-       - 禁止游戏运行时后台下载 (AllowDownloadsDuringGameplay=0)，保障竞技网络低延迟与磁盘 IO 稳定。
-    6. 用户偏好规范化：将 Steam 客户端默认界面语言锁定为简体中文 (schinese)。
-    7. 防火墙基线：按当前 Steam 与已发现 WebHelper 组件共用规则规格，委派内部辅助算子 _firewall.ps1 巡检、修复和回读本地入站阻断规则；不修改系统默认策略，不将配置检查等同实际流量验收。
-    8. config.vdf 按 InstallConfigStore/Software/Valve/Steam 完整路径读取并定点更新直接子键，保留其他内容；已有文件损坏、目标路径缺失/歧义或含条件/包含指令时阻断，写入后回读校验受控值。
-
+    先下载并校验 Valve 官方签名后限时静默部署 Steam，压制开机自启、锁定简体中文、
+    定点读写 config.vdf 受控子键并收敛 Steam 与 WebHelper 入站阻断规则。
+    Check 只读；Sync 与 Uninstall 运行中阻断不强杀；卸载保留 steamapps/userdata 并经 HumanHandoff 输出手动清理命令。
 .PARAMETER Action
-    指定生命周期操作模式，可选值:
-    - Sync      : 增量对齐受控基线 (默认，缺失则装、偏离则修)
-    - Check     : 只查不改体检巡检 (只读比对受控属性 Diff)
-    - Uninstall : 移除 Steam 核心运行时与服务，默认保留安装目录内 steamapps、userdata
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行流水线。
-
+    操作模式：Sync（默认）、Check、Uninstall。
 .PARAMETER Force
-    配合 Sync 使用，强制重新拉取官方安装包覆盖部署 Steam 客户端核心并回正配置。
-
-.PARAMETER Purge
-    配合 Uninstall 使用，删除安装目录内 steamapps 游戏库与 userdata 用户数据；不追踪外部游戏库或目录外存档，不等于安全擦除。
-
-.EXAMPLE
-    # 只查不改体检巡检
-    pwsh -File .\desktop\apps\steam\steam.ps1 -Action Check
-
-    # 交互式检查并应用工程基线
-    pwsh -File .\desktop\apps\steam\steam.ps1
-
-    # 强制重新部署覆盖本体并对齐基线
-    pwsh -File .\desktop\apps\steam\steam.ps1 -Force
-
-    # 安全清洁卸载 (保留游戏库与存档)
-    pwsh -File .\desktop\apps\steam\steam.ps1 -Action Uninstall
-
-    # 卸载并删除安装目录内游戏库与用户数据 (不处理外部库与目录外存档)
-    pwsh -File .\desktop\apps\steam\steam.ps1 -Action Uninstall -Purge
+    配合 Sync 强制重新部署 Steam 客户端核心并回正配置。
 #>
 
 [CmdletBinding()]
@@ -54,9 +17,7 @@ param(
     [ValidateSet("Sync", "Check", "Uninstall")]
     [string]$Action = "Sync",
 
-    [switch]$Yes,
-    [switch]$Force,
-    [switch]$Purge
+    [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
@@ -65,30 +26,24 @@ $ProgressPreference = "SilentlyContinue"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】本脚本已全面转向 PowerShell 7+ (pwsh)，不兼容旧版 Windows PowerShell 5.1。请使用 'pwsh' 执行本脚本。"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
     throw "【权限错误】Steam 自动化部署与系统开机项管控需管理员特权，请在提升的 pwsh 会话中重新执行！"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if (-not $consoleUser) { $consoleUser = $currentUser }
-
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】检测到终端运行身份 [$currentUser] 与当前桌面登录用户 [$consoleUser] 不一致！为防止将受控配置与注册表错误写入 [$currentUser] 账户，请直接在 [$consoleUser] 桌面会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 # ==============================================================================
 # 2. 应用元数据与部署基准路径锁定 (Golden Baseline Paths)
 # ==============================================================================
-$AppId        = "steam"
 $AppName      = "Steam 游戏平台"
-$ProcessName  = "steam"
 
 $steamReg     = Get-ItemProperty -Path "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue
 $InstallDir   = if ($steamReg.SteamPath) { $steamReg.SteamPath -replace '/', '\' } else { "D:\prog\Steam" }
@@ -272,71 +227,133 @@ function Remove-SteamCleanupEntry {
     if ($null -ne (Get-SteamCleanupItem $Path)) { throw "Steam 清理目标仍存在: $Path" }
 }
 
+function Assert-SteamStopped {
+    if (Get-Process -ErrorAction Stop | Where-Object ProcessName -in @('steam', 'steamwebhelper', 'steamservice', 'gameoverlayui')) {
+        throw 'Steam 仍在运行或已重新启动，未执行变更；请结束游戏并退出 Steam 后重新执行。'
+    }
+}
+
 function Remove-SteamInstallContent {
-    param([string]$Path, [switch]$Purge)
+    param([string]$Path)
 
     $root = Assert-SteamCleanupRoot $Path
     if ($null -eq (Get-SteamCleanupItem $root)) { return }
     $preserved = @('steamapps', 'userdata')
     foreach ($child in @(Get-ChildItem -LiteralPath $root -Force -ErrorAction Stop)) {
-        if (-not $Purge -and $child.Name -in $preserved) { continue }
+        if ($child.Name -in $preserved) { continue }
         Remove-SteamCleanupEntry -Path $child.FullName
     }
     $remaining = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction Stop)
-    if ($Purge -and $remaining.Count -gt 0) { throw 'Steam Purge 后安装目录仍有内容。' }
     if (@($remaining | Where-Object Name -notin $preserved).Count -gt 0) {
         throw 'Steam 普通卸载后仍有非保留对象。'
     }
     if ($remaining.Count -eq 0) { Remove-SteamCleanupEntry -Path $root }
 }
 
+function Get-SteamManualCleanupCommands {
+    param([string]$RootPath, [string]$CommonPath)
+    $cmds = [Collections.Generic.List[string]]::new()
+    foreach ($p in @(
+        (Join-Path $RootPath 'steamapps'),
+        (Join-Path $RootPath 'userdata'),
+        $RootPath,
+        $CommonPath
+    )) {
+        if ($p -and (Test-Path -LiteralPath $p)) {
+            $cmds.Add("Remove-Item -LiteralPath '$p' -Recurse -Force")
+        }
+    }
+    return @($cmds)
+}
+
 # ==============================================================================
 # 3. 独立流转分支：清洁卸载 (-Action Uninstall)
 # ==============================================================================
 if ($Action -eq "Uninstall") {
+    Assert-SteamStopped
     $cleanupRoot = Assert-SteamCleanupRoot $InstallDir
-    if (-not $Yes) {
-        Write-Host "`n▲ [清洁卸载警示] 即将清理 Steam 客户端核心、系统服务与自启动项！" -ForegroundColor Yellow
-        Write-Host "   安装目录: $cleanupRoot" -ForegroundColor Gray
-        Write-Host $(if ($Purge) { '▲ 以下安装目录内游戏库与用户数据将被删除，无法由脚本恢复:' } else { '○ 以下安装目录内游戏库与用户数据将保留:' }) -ForegroundColor Yellow
-        foreach ($d in $HighValueUserData) {
-            Write-Host ("   - {0}" -f $d) -ForegroundColor Gray
+    Write-Host "`n◊ [清洁卸载警示] 即将清理 Steam 客户端核心、系统服务与自启动项！" -ForegroundColor Yellow
+    Write-Host "   安装目录: $cleanupRoot" -ForegroundColor Gray
+    Write-Host '∘ 以下安装目录内游戏库与用户数据将保留（卸载后将核验残留并输出手动彻底清理命令）:' -ForegroundColor Yellow
+    foreach ($d in $HighValueUserData) {
+        Write-Host ("   - {0}" -f $d) -ForegroundColor Gray
+    }
+    Write-Host "   不处理其他磁盘游戏库或目录外存档；重解析点仅删除链接本身，不进入外部目标。`n" -ForegroundColor Gray
+    $confirm = (Read-Host '确认卸载 Steam（保留安装目录内游戏库与用户数据）? [y/N]').Trim()
+    if ($confirm -notmatch '^(y|yes)$') {
+        Write-Host "∅ 用户已取消卸载操作，安全退出。`n" -ForegroundColor DarkGray
+        return
+    }
+
+    Assert-SteamStopped
+    Write-Host "`n↦ [清洁卸载模式] 正在停止服务并清理 Steam 环境..." -ForegroundColor Yellow
+
+    $cleanupErrors = [Collections.Generic.List[string]]::new()
+
+    $steamSvc = $null
+    try {
+        $steamSvc = Get-Service -Name "Steam Client Service" -ErrorAction Stop
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoServiceFoundForGivenName*') {
+            $cleanupErrors.Add("查询 Steam Client Service 失败: $($_.Exception.Message)")
         }
-        Write-Host "   不处理其他磁盘游戏库或目录外存档；重解析点仅删除链接本身，不进入外部目标。`n" -ForegroundColor Gray
-        $prompt = if ($Purge) { '确认卸载并删除上述安装目录内游戏库与用户数据? [y/N]' } else { '确认卸载 Steam（保留安装目录内游戏库与用户数据）? [y/N]' }
-        $confirm = (Read-Host $prompt).Trim()
-        if ($confirm -notmatch '^(y|yes)$') {
-            Write-Host "[-] 用户已取消卸载操作，安全退出。`n" -ForegroundColor DarkGray
-            return
+    }
+    if ($null -ne $steamSvc) {
+        try {
+            if ($steamSvc.Status -ne 'Stopped') {
+                if ($steamSvc.Status -ne 'StopPending') {
+                    Stop-Service -InputObject $steamSvc -NoWait -ErrorAction Stop
+                }
+                $steamSvc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [timespan]::FromSeconds(10))
+            }
+            $global:LASTEXITCODE = $null
+            & sc.exe delete "Steam Client Service" 2>&1 | Out-Null
+            $svcExit = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+            if ($svcExit -ne 0) { throw "sc.exe delete 返回退出码 $svcExit" }
+            Write-Host "   - 已停止并注销 Steam Client Service 系统服务。" -ForegroundColor Gray
+        } catch {
+            $cleanupErrors.Add("停止/注销 Steam Client Service 失败: $($_.Exception.Message)")
         }
     }
 
-    Write-Host "`n▶ [清洁卸载模式] 正在终止常驻进程并清理 Steam 环境..." -ForegroundColor Yellow
-
-    Get-Process -Name "steam", "steamwebhelper", "steamservice", "gameoverlayui" -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Milliseconds 800
-
-    if (Get-Service -Name "Steam Client Service" -ErrorAction SilentlyContinue) {
-        Stop-Service -Name "Steam Client Service" -Force -ErrorAction SilentlyContinue
-        & sc.exe delete "Steam Client Service" 2>&1 | Out-Null
-        Write-Host "   - 已停止并注销 Steam Client Service 系统服务。" -ForegroundColor Gray
+    if (Get-ItemProperty -LiteralPath "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Steam" -ErrorAction SilentlyContinue) {
+        try { Remove-ItemProperty -LiteralPath "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Steam" -Force -ErrorAction Stop }
+        catch { $cleanupErrors.Add("移除 HKCU Run Steam 失败: $($_.Exception.Message)") }
     }
-
-    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Steam" -ErrorAction SilentlyContinue
     @(
-        "HKCU:\Software\Valve",
-        "HKLM:\SOFTWARE\Valve",
-        "HKLM:\SOFTWARE\WOW6432Node\Valve",
+        "HKCU:\Software\Valve\Steam",
+        "HKLM:\SOFTWARE\Valve\Steam",
+        "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam",
         "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam",
         "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam",
         "HKCU:\Software\Classes\steam",
         "HKLM:\SOFTWARE\Classes\steam"
     ) | ForEach-Object {
-        if (Test-Path $_) { Remove-Item -Path $_ -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $_) {
+            try { Remove-Item -LiteralPath $_ -Recurse -Force -ErrorAction Stop }
+            catch { $cleanupErrors.Add("删除注册表项 [$_] 失败: $($_.Exception.Message)") }
+        }
+    }
+    # 仅在 Valve 父键无任何其他子键或键值时清理空父键，不触碰其他 Valve 产品
+    foreach ($valveParent in @("HKCU:\Software\Valve", "HKLM:\SOFTWARE\Valve", "HKLM:\SOFTWARE\WOW6432Node\Valve")) {
+        if (Test-Path -LiteralPath $valveParent) {
+            try {
+                $k = Get-Item -LiteralPath $valveParent -ErrorAction Stop
+                if ($k.SubKeyCount -eq 0 -and $k.ValueCount -eq 0) {
+                    Remove-Item -LiteralPath $valveParent -Force -ErrorAction Stop
+                }
+            } catch {
+                $cleanupErrors.Add("检查/清理空注册表父键 [$valveParent] 失败: $($_.Exception.Message)")
+            }
+        }
     }
 
-    Get-NetFirewallRule -Name "Steam-*-Block-In-*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-    Write-Host "   - 已移除 Valve 注册表项、协议、防火墙规则与开机自启项。" -ForegroundColor Gray
+    try {
+        [void](& $firewall -Task RemoveRules -Names @("Steam-*-Block-In-*"))
+    } catch {
+        $cleanupErrors.Add("移除 Steam 防火墙规则失败: $($_.Exception.Message)")
+    }
+    Write-Host "   - 已移除 Steam 注册表项、协议、防火墙规则与开机自启项。" -ForegroundColor Gray
 
     $shortcuts = @(
         (Join-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" "Steam.lnk"),
@@ -346,20 +363,28 @@ if ($Action -eq "Uninstall") {
         "C:\Users\Public\Desktop\Steam.lnk"
     )
     foreach ($sc in $shortcuts) {
-        Remove-SteamCleanupEntry -Path $sc
+        try { Remove-SteamCleanupEntry -Path $sc }
+        catch { $cleanupErrors.Add("清理快捷方式 [$sc] 失败: $($_.Exception.Message)") }
     }
 
     $steamLocalApp = Join-Path $env:LOCALAPPDATA "Steam"
-    Remove-SteamCleanupEntry -Path $steamLocalApp
+    try { Remove-SteamCleanupEntry -Path $steamLocalApp }
+    catch { $cleanupErrors.Add("清理缓存目录 [$steamLocalApp] 失败: $($_.Exception.Message)") }
+
+    Write-Host "   - 正在清理安装目录核心组件（保留 steamapps 与 userdata）..." -ForegroundColor Gray
+    Remove-SteamInstallContent -Path $cleanupRoot
 
     $steamCommon = "${env:ProgramFiles(x86)}\Common Files\Steam"
-    Remove-SteamCleanupEntry -Path $steamCommon
+    $manualCmds = @(Get-SteamManualCleanupCommands -RootPath $cleanupRoot -CommonPath $steamCommon)
+    if ($manualCmds.Count -gt 0) {
+        Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData ("Steam 核心已卸载，检测到以下保留数据或共享组件残留。如需彻底无残留清除，请确认后手动执行：`n" + ($manualCmds -join "`n"))
+    }
 
-    Write-Host "   - 正在清理安装目录（Purge=$([bool]$Purge)）..." -ForegroundColor Gray
-    Remove-SteamInstallContent -Path $cleanupRoot -Purge:$Purge
+    if ($cleanupErrors.Count -gt 0) {
+        throw "Steam 安装目录核心已清理，但部分系统残留注销失败 ($($cleanupErrors.Count) 项)：$($cleanupErrors -join '; ')"
+    }
 
-    $dataResult = if ($Purge) { '安装目录已删除；目录内游戏库与用户数据已清理' } else { '安装目录核心组件已清理；其中原有 steamapps、userdata 已保留（若存在）' }
-    Write-Host "`n✔ [安装目录清理已核验] $dataResult。系统注销步骤已执行；其他磁盘游戏库与目录外存档不在清理范围。`n" -ForegroundColor Green
+    Write-Host "`n✓ [安装目录清理已核验] 安装目录核心组件已清理；其中原有 steamapps、userdata 已保留（若存在）。其他磁盘游戏库与目录外存档不在清理范围。`n" -ForegroundColor Green
     return
 }
 
@@ -368,7 +393,7 @@ if ($Action -eq "Uninstall") {
 # ==============================================================================
 Write-Host "`n====================================================================" -ForegroundColor Cyan
 Write-Host "  应用生命周期管理与基线巡检: $AppName (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1} | 部署路径: {2}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查"), $InstallDir) -ForegroundColor DarkGray
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查 | 部署路径: {1}" -f $Action, $InstallDir) -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 $AuditBoard = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -514,12 +539,6 @@ function Set-VdfBlockKey {
     return $Text.Insert($block.CloseStart, "$newline$indent`t$quotedKey`t`t$quotedValue$newline$indent")
 }
 
-function Assert-SteamStopped {
-    if (Get-Process -ErrorAction Stop | Where-Object ProcessName -in @('steam', 'steamwebhelper', 'gameoverlayui')) {
-        throw 'Steam 仍在运行或已重新启动，未写入当前配置；请结束游戏并退出 Steam 后重新执行。'
-    }
-}
-
 function Read-SteamConfigSnapshot {
     param([string]$Path)
 
@@ -582,12 +601,11 @@ foreach ($spec in $ManagedSpecs) {
 
     $expDisplay = if ($spec.Type -eq "Firewall") { "已阻断入站 (Block)" } else { $spec.Expected }
     $AuditBoard.Add([PSCustomObject]@{
-        状态     = if ($isMatch) { " ✔" } else { " ▲" }
+        状态     = if ($isMatch) { " ✓" } else { " ◊" }
         模块     = $spec.Module
         属性     = $spec.Property
         实机     = $actualStr
         基线     = $expDisplay
-        状态判定 = if ($isMatch) { "✔ 匹配" } else { "✘ 偏离" }
     })
 
     if (-not $isMatch) {
@@ -602,23 +620,21 @@ foreach ($spec in $ManagedSpecs) {
     }
 }
 
-if (-not $Yes) {
-    Write-Host "`n▶ [巡检看板] Steam 原子受控属性审计清单:" -ForegroundColor Cyan
-    $AuditBoard | Select-Object 状态, 模块, 属性, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
-}
+Write-Host "`n↦ [巡检看板] Steam 原子受控属性审计清单:" -ForegroundColor Cyan
+$AuditBoard | Select-Object 状态, 模块, 属性, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
 
 $driftCount = $PendingItems.Count
 if ($Action -eq "Check") {
     if ($driftCount -eq 0) {
-        Write-Host "✔ [巡检完成] 所有受控属性与工程基线完全一致，无需调整。`n" -ForegroundColor Green
+        Write-Host "✓ [巡检完成] 所有受控属性与工程基线完全一致，无需调整。`n" -ForegroundColor Green
     } else {
-        Write-Host ("▲ 共发现 {0} 项基线偏离。执行默认模式 (-Action Sync) 即可自动对齐。`n" -f $driftCount) -ForegroundColor Yellow
+        Write-Host ("◊ 共发现 {0} 项基线偏离。执行默认模式 (-Action Sync) 即可自动对齐。`n" -f $driftCount) -ForegroundColor Yellow
     }
     return
 }
 
 if ($driftCount -eq 0 -and $isInstalled -and -not $Force) {
-    Write-Host "✔ [巡检完成] 所有受控属性与策略均已符合工程基线，无需执行写入变更。`n" -ForegroundColor Green
+    Write-Host "✓ [巡检完成] 所有受控属性与策略均已符合工程基线，无需执行写入变更。`n" -ForegroundColor Green
     return
 }
 
@@ -632,98 +648,109 @@ Assert-SteamStopped
 # 5.2 未安装或强制重装审查门禁
 $needBinaryDeploy = (-not $isInstalled) -or $Force
 if ($needBinaryDeploy) {
-    if (-not $Yes) {
-        $promptMsg = if (-not $isInstalled) {
-            "未检测到 Steam 客户端本体，是否立即拉取官方安装器进行部署？[Y/n]"
-        } else {
-            "已开启强制重新部署 (-Force)，是否重新拉取并覆盖安装 Steam 核心？[Y/n]"
-        }
-        $shouldInstall = (Read-Host $promptMsg).Trim()
-        if ($shouldInstall -match "^(n|no)$") {
-            Write-Host "[-] 操作已由用户取消，安全退出。`n" -ForegroundColor DarkGray
-            return
-        }
+    $promptMsg = if (-not $isInstalled) {
+        "未检测到 Steam 客户端本体，是否立即拉取官方安装器进行部署？[Y/n]"
+    } else {
+        "已开启强制重新部署 (-Force)，是否重新拉取并覆盖安装 Steam 核心？[Y/n]"
+    }
+    $shouldInstall = (Read-Host $promptMsg).Trim()
+    if ($shouldInstall -match "^(n|no)$") {
+        Write-Host "∅ 操作已由用户取消，安全退出。`n" -ForegroundColor DarkGray
+        return
     }
 }
 
 # 5.3 策略审查门禁 (Shift-Left Gate: 目的与影响结构化逐项直出)
-if (-not $Yes) {
-    Write-Host "`n▶ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
-    Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
-    $idx = 1
-    foreach ($p in $PendingItems) {
-        Write-Host ("`n   [{0}] {1}" -f $idx, $p.Property) -ForegroundColor Yellow
-        Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
-        Write-Host ("       - [目的] {0}" -f $p.Purpose) -ForegroundColor White
-        Write-Host ("       - [影响] {0}" -f $p.Impact) -ForegroundColor Gray
-        $idx++
-    }
+Write-Host "`n↦ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
+Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
+$idx = 1
+foreach ($p in $PendingItems) {
+    Write-Host ("`n   [{0}] {1}" -f $idx, $p.Property) -ForegroundColor Yellow
+    Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
+    Write-Host ("       - [目的] {0}" -f $p.Purpose) -ForegroundColor White
+    Write-Host ("       - [影响] {0}" -f $p.Impact) -ForegroundColor Gray
+    $idx++
+}
 
-    $gateChoice = (Read-Host "`n确认应用上述工程基线配置? [Y] 确认执行 / [Q] 退出 (默认 Y)").Trim()
-    if ($gateChoice -notin @('', 'Y', 'y', 'YES', 'yes', 'Q', 'q', 'QUIT', 'quit', 'N', 'n', 'NO', 'no')) {
-        throw '无效授权输入；未执行本模块写入。'
-    }
-    if ($gateChoice -match '^(q|quit|n|no)$') {
-        Write-Host "[-] 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
-        return
-    }
+$gateChoice = (Read-Host "`n确认应用上述工程基线配置? [Y] 确认执行 / [Q] 退出 (默认 Y)").Trim()
+if ($gateChoice -notin @('', 'Y', 'y', 'YES', 'yes', 'Q', 'q', 'QUIT', 'quit', 'N', 'n', 'NO', 'no')) {
+    throw '无效授权输入；未执行本模块写入。'
+}
+if ($gateChoice -match '^(q|quit|n|no)$') {
+    Write-Host "∅ 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
+    return
 }
 
 # ==============================================================================
 # 6. 阶段 3: 单向原子落盘 (Apply)
 # ==============================================================================
 
-# 6.1 程序本体安装或覆盖升级
+# 6.1 程序本体安装或覆盖升级 (先下载并校验 Valve 官方签名，再修改路径注册表并限时执行)
 Assert-SteamStopped
 if ($needBinaryDeploy) {
-    Write-Host "`n▶ 正在准备通过官方安装器部署 Steam 至: $InstallDir..." -ForegroundColor Cyan
+    Write-Host "`n↦ 正在准备通过官方安装器部署 Steam 至: $InstallDir..." -ForegroundColor Cyan
 
-    @(
-        "HKCU:\Software\Valve\Steam",
-        "HKLM:\SOFTWARE\Valve\Steam",
-        "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam"
-    ) | ForEach-Object {
-        if (Test-Path $_) {
-            Remove-ItemProperty -Path $_ -Name "InstallPath" -ErrorAction SilentlyContinue
-            Remove-ItemProperty -Path $_ -Name "SteamPath" -ErrorAction SilentlyContinue
+    $installerPath = Join-Path $env:TEMP "SteamSetup.exe"
+    $steamUrl = "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe"
+    $process = $null
+
+    try {
+        Invoke-DownloadFile -Url $steamUrl -OutFile $installerPath -Description "Steam 官方安装程序" -MinBytes 1048576 -TimeoutSec 180
+
+        $sig = Get-AuthenticodeSignature -LiteralPath $installerPath -ErrorAction Stop
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Valve') {
+            throw "Steam 官方安装器 Authenticode 签名校验失败: $($sig.Status) / $($sig.SignerCertificate.Subject)"
+        }
+
+        @(
+            "HKCU:\Software\Valve\Steam",
+            "HKLM:\SOFTWARE\Valve\Steam",
+            "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam"
+        ) | ForEach-Object {
+            if (Test-Path -LiteralPath $_) {
+                Remove-ItemProperty -LiteralPath $_ -Name "InstallPath" -ErrorAction SilentlyContinue
+                Remove-ItemProperty -LiteralPath $_ -Name "SteamPath" -ErrorAction SilentlyContinue
+            }
+        }
+
+        Ensure-Dir $InstallDir
+        Write-Host "   - 正在静默释放 Steam 客户端核心..." -ForegroundColor Gray
+        $cleanDir = $InstallDir.TrimEnd('\')
+        Assert-SteamStopped
+        $process = Start-Process -FilePath $installerPath -ArgumentList "/S /LANGUAGE=schinese /D=$cleanDir" -PassThru -ErrorAction Stop
+        if ($null -eq $process) {
+            throw "无法启动 Steam 官方安装程序。"
+        }
+        if (-not $process.WaitForExit(300000)) {
+            throw "Steam 官方安装程序运行超过 300 秒尚未退出；请等待其结束后重新巡检。"
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "Steam 官方安装程序异常退出 (退出码: $($process.ExitCode))；未继续配置。"
+        }
+    } finally {
+        if ($null -ne $process) { $process.Dispose() }
+        if (Test-Path -LiteralPath $installerPath) {
+            try { Remove-Item -LiteralPath $installerPath -Force -ErrorAction Stop }
+            catch { Write-Warning "清理 Steam 临时安装器失败 [$installerPath]: $($_.Exception.Message)" }
         }
     }
 
-    Ensure-Dir $InstallDir
-    $installerPath = Join-Path $env:TEMP "SteamSetup.exe"
-    $steamUrl = "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe"
-
-    Invoke-DownloadFile -Url $steamUrl -OutFile $installerPath -Description "Steam 官方安装程序" -TimeoutSec 180
-
-    Write-Host "   - 正在静默释放 Steam 客户端核心..." -ForegroundColor Gray
-    $cleanDir = $InstallDir.TrimEnd('\')
-    Assert-SteamStopped
-    $process = Start-Process -FilePath $installerPath -ArgumentList "/S /LANGUAGE=schinese /D=$cleanDir" -Wait -PassThru
-
-    Start-Sleep -Seconds 3
-    if (Test-Path $installerPath) { Remove-Item -Path $installerPath -Force -ErrorAction SilentlyContinue }
-
-    if ($null -eq $process -or $process.ExitCode -ne 0) {
-        $exitCode = if ($null -ne $process) { $process.ExitCode } else { '<未知>' }
-        throw "Steam 官方安装程序异常退出 (退出码: $exitCode)；未继续配置。"
-    }
-
     $actualExe = Join-Path $InstallDir "steam.exe"
-    if (-not (Test-Path $actualExe)) {
+    if (-not (Test-Path -LiteralPath $actualExe -PathType Leaf)) {
         throw "Steam 静默安装完成，但在目标基准目录 [$InstallDir] 下未能定位到 steam.exe！"
     }
     $AppExe = $actualExe
     $isInstalled = $true
-    Write-Host "✔ Steam 客户端已成功部署至基准目录: $InstallDir" -ForegroundColor Green
+    Write-Host "✓ Steam 客户端已成功部署至基准目录: $InstallDir" -ForegroundColor Green
 }
 
 # 6.2 禁用开机自启与注册表基线对齐
 Assert-SteamStopped
-Write-Host "`n▶ 正在执行开机自启动抑制与注册表基线对齐..." -ForegroundColor Cyan
+Write-Host "`n↦ 正在执行开机自启动抑制与注册表基线对齐..." -ForegroundColor Cyan
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 if ((Get-ItemProperty -Path $runKey -ErrorAction SilentlyContinue).Steam) {
     Remove-ItemProperty -Path $runKey -Name "Steam" -Force -ErrorAction SilentlyContinue
-    Write-Host "✔ 已从 HKCU Run 注册表中移除 Steam 自启项。" -ForegroundColor Green
+    Write-Host "✓ 已从 HKCU Run 注册表中移除 Steam 自启项。" -ForegroundColor Green
 }
 
 $steamUserReg = "HKCU:\Software\Valve\Steam"
@@ -738,7 +765,7 @@ $verifyRegLang = (Get-ItemProperty -Path $steamUserReg -ErrorAction SilentlyCont
 if ($verifyRegLang -cne "schinese") {
     throw "HKCU Valve\Steam 注册表界面语言回读校验失败，未匹配基线。"
 }
-Write-Host "✔ 已核验 HKCU Valve\Steam 注册表界面语言为 schinese。" -ForegroundColor Green
+Write-Host "✓ 已核验 HKCU Valve\Steam 注册表界面语言为 schinese。" -ForegroundColor Green
 
 $hklmSteamReg = "HKLM:\SOFTWARE\WOW6432Node\Valve\Steam"
 if (Test-Path $hklmSteamReg) {
@@ -749,7 +776,7 @@ if (Test-Path $hklmSteamReg) {
 }
 
 # 6.3 注入全局 config.vdf 性能策略
-Write-Host "▶ 正在单向对齐全局 config.vdf 性能配置..." -ForegroundColor Cyan
+Write-Host "↦ 正在单向对齐全局 config.vdf 性能配置..." -ForegroundColor Cyan
 Ensure-Dir (Split-Path $ConfigFile -Parent)
 
 Assert-SteamStopped
@@ -784,18 +811,18 @@ try {
 } catch {
     throw "config.vdf 回读校验失败（本次已写入: $globalWritten）: $($_.Exception.Message)"
 }
-Write-Host "✔ config.vdf 受控值回读校验通过（本次已写入: $globalWritten）: $ConfigFile" -ForegroundColor Green
+Write-Host "✓ config.vdf 受控值回读校验通过（本次已写入: $globalWritten）: $ConfigFile" -ForegroundColor Green
 
 # 6.5 安装后重新发现当前组件，按同一规格收敛并回读本地规则
 $fwRules = Get-SteamFirewallSpecs
 $firewallApplied = Sync-AppFirewallRules -Specs $fwRules
-Write-Host "✔ 本地入站阻断规则及受控过滤器已回读核验，本次修改 $firewallApplied 条；未验证实际流量或上级策略。" -ForegroundColor Green
+Write-Host "✓ 本地入站阻断规则及受控过滤器已回读核验，本次修改 $firewallApplied 条；未验证实际流量或上级策略。" -ForegroundColor Green
 
 # ==============================================================================
 # 7. 阶段 4: 尾部简报与动态真待办 (Report)
 # ==============================================================================
 Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host "  ✔ [$AppName] 基线与系统管控对齐完成！" -ForegroundColor Green
+Write-Host "  ✓ [$AppName] 基线与系统管控对齐完成！" -ForegroundColor Green
 Write-Host "====================================================================" -ForegroundColor Green
 Write-Host "   - 开机管理: 已从注册表移除 Steam 常驻自启" -ForegroundColor Gray
 Write-Host "   - 界面偏好: Steam 默认语言已锁定为简体中文 (schinese)" -ForegroundColor Gray

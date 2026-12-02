@@ -4,7 +4,7 @@
 set -euo pipefail
 export LC_ALL=C
 
-fail() { printf '✘ %s\n' "$*" >&2; exit 1; }
+fail() { printf '✗ %s\n' "$*" >&2; exit 1; }
 [[ $(id -u) -ne 0 ]] || fail '请以 sudo 运维用户执行'
 
 passwd_rc=0
@@ -54,17 +54,34 @@ if (( need_create )); then
     printf 'DenyUsers ctrsvc\n' | sudo install -o root -g root -m 644 /dev/stdin /etc/ssh/sshd_config.d/00-ctrsvc.conf
     sudo sshd -t
     sudo systemctl reload sshd
-    printf '✔ ctrsvc 账户已创建\n'
+    printf '✓ ctrsvc 账户已创建\n'
     sudo passwd -S ctrsvc
     id ctrsvc
 else
-    printf '○ 检测到已合规的 ctrsvc 账户与 /home/ctrsvc，跳过建账。\n'
+    printf '∘ 检测到已合规的 ctrsvc 账户与 /home/ctrsvc，核验约束条件...\n'
+    [[ $(id -G ctrsvc) == "$p_gid" ]] || fail 'ctrsvc 包含多余附属组'
+    passwd_status=$(sudo passwd -S ctrsvc) || fail '无法读取 ctrsvc 密码状态'
+    read -r _ p_lock _ <<< "$passwd_status"
+    [[ "$p_lock" == L || "$p_lock" == LK ]] || fail 'ctrsvc 密码未处于锁定状态'
+    for mapping in /etc/subuid /etc/subgid; do
+        ! sudo test -L "$mapping" && sudo test -f "$mapping" \
+            || fail "映射文件无效或为符号链接: $mapping"
+        awk -F: -v user=ctrsvc -v uid="$p_uid" '
+            NF != 3 || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || $3 == 0 { bad=1 }
+            { start[NR]=$2; count[NR]=$3; if ($1 == user || $1 == uid) { target=NR; found++ } }
+            END {
+                if (bad || found != 1 || count[target] < 65536 || start[target] <= 0) exit 1
+                for (i=1; i<=NR; i++)
+                    if (i != target && start[i] < start[target]+count[target] && start[target] < start[i]+count[i]) exit 1
+            }' "$mapping" || fail "ctrsvc 在 $mapping 中的区间授权无效或重叠"
+    done
     ! sudo test -L /etc/ssh/sshd_config.d/00-ctrsvc.conf \
         || fail '/etc/ssh/sshd_config.d/00-ctrsvc.conf 不能为符号链接'
     if sudo test -e /etc/ssh/sshd_config.d/00-ctrsvc.conf; then
         sudo test -f /etc/ssh/sshd_config.d/00-ctrsvc.conf \
             && printf 'DenyUsers ctrsvc\n' | sudo cmp -s /etc/ssh/sshd_config.d/00-ctrsvc.conf - \
             || fail '/etc/ssh/sshd_config.d/00-ctrsvc.conf 内容不匹配'
+        sudo sshd -t
     else
         sudo install -d -o root -g root -m 755 /etc/ssh/sshd_config.d
         printf 'DenyUsers ctrsvc\n' | sudo install -o root -g root -m 644 /dev/stdin /etc/ssh/sshd_config.d/00-ctrsvc.conf
@@ -140,7 +157,7 @@ CHECK
 sudo install -o root -g root -m 755 /dev/stdin /usr/local/bin/ctrsvc-shell <<'SHELL'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $(id -u) -ne 0 ]] || { printf '✘ 请以 sudo 运维用户执行\n' >&2; exit 1; }
+[[ $(id -u) -ne 0 ]] || { printf '✗ 请以 sudo 运维用户执行\n' >&2; exit 1; }
 business_uid=$(id -u ctrsvc)
 exec sudo systemd-run --user --machine=ctrsvc@.host --pty --wait --collect \
     --service-type=exec --expand-environment=no --working-directory=/home/ctrsvc \
@@ -155,5 +172,5 @@ business_uid=$(id -u ctrsvc)
 sudo systemctl start "user@$business_uid.service"
 [[ $(loginctl show-user ctrsvc -p Linger --value) == yes ]]
 sudo systemctl is-active --quiet "user@$business_uid.service"
-printf '✔ Podman 底座已就绪；日常请直接执行 ctrsvc-shell 进入业务管理上下文。\n'
+printf '✓ Podman 底座已就绪；日常请直接执行 ctrsvc-shell 进入业务管理上下文。\n'
 )

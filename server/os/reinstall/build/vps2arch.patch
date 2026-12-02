@@ -26,7 +26,7 @@
  trap 'trap_err $LINENO $?' ERR
  
  trap_err() {
-@@ -75,54 +77,20 @@
+@@ -75,56 +77,22 @@
  fi
  
  usage_and_exit() {
@@ -92,8 +92,11 @@
 +  --force-cn                     强制使用国内镜像源
 +  -h, --help                     显示本帮助并退出
  EOF
-     exit 1
+-    exit 1
++    exit "${1:-1}"
  }
+ 
+ info() {
 @@ -204,11 +172,10 @@
      show_url_in_args "$@" >&2
  
@@ -107,7 +110,32 @@
              return
          else
              ret=$?
-@@ -273,7 +240,22 @@
+@@ -229,22 +196,8 @@
+ }
+ 
+ is_in_china() {
+-    [ "$force_cn" = 1 ] && return 0
+-
+-    if [ -z "$_loc" ]; then
+-        # www.cloudflare.com/dash.cloudflare.com 国内访问的是美国服务器，而且部分地区被墙
+-        # 以下这些都是用 cf cdn 且开通了国内 cdn 节点
+-        # www.visa.com.cn
+-        # www.garmin.com.cn
+-        # www.prologis.cn
+-        # www.autodesk.com.cn
+-        # www.keysight.com.cn
+-        if ! _loc=$(curl -L http://www.qualcomm.cn/cdn-cgi/trace | grep '^loc=' | cut -d= -f2 | grep .); then
+-            error_and_exit "Can not get location."
+-        fi
+-        echo "Location: $_loc" >&2
+-    fi
+-    [ "$_loc" = CN ]
++    # 本构建移除明文第三方 GeoIP 探测；默认使用官方 HTTPS 全球镜像，仅显式传 --force-cn 时切换 CN 镜像。
++    [ "$force_cn" = 1 ]
+ }
+ 
+ is_in_windows() {
+@@ -273,7 +226,22 @@
      cp -f /reinstall-vmlinuz "$dir"
  
      if is_have_initrd; then
@@ -131,7 +159,7 @@
      fi
  
      if is_use_firmware; then
-@@ -457,7 +439,7 @@
+@@ -457,7 +425,7 @@
      # ${PIPESTATUS[n]} 表示第n个管道的返回值
      echo $url
      for i in $(seq 5 -1 0); do
@@ -140,7 +168,22 @@
              1> >(exec head -c 1048576 >$tmp_file) \
              2> >(exec grep -v 'curl: (23)' >&2); then
              break
-@@ -1677,10 +1659,6 @@
+@@ -1507,11 +1475,11 @@
+     setos_alpine() {
+         is_virt && flavour=virt || flavour=lts
+ 
+-        # 不要用https 因为甲骨文云arm initramfs阶段不会从硬件同步时钟，导致访问https出错
++        # 本构建仅支持 x86-64，救援内核与 initrd 强制使用 HTTPS
+         if is_in_china; then
+-            mirror=http://mirror.nju.edu.cn/alpine/v$releasever
++            mirror=https://mirror.nju.edu.cn/alpine/v$releasever
+         else
+-            mirror=http://dl-cdn.alpinelinux.org/alpine/v$releasever
++            mirror=https://dl-cdn.alpinelinux.org/alpine/v$releasever
+         fi
+         set_osvar vmlinuz "$mirror/releases/$basearch/netboot/vmlinuz-$flavour"
+         set_osvar initrd "$mirror/releases/$basearch/netboot/initramfs-$flavour"
+@@ -1677,10 +1645,6 @@
      windows) [ -n "$image_name" ] || error_and_exit "Install Windows need --image-name." ;;
      esac
  
@@ -151,7 +194,7 @@
  }
  
  get_cmd_path() {
-@@ -2025,19 +2003,27 @@
+@@ -2025,19 +1989,27 @@
  }
  
  get_local_bootloader_type() {
@@ -183,7 +226,7 @@
              _bootloader_type="limine"
  
          elif is_have_cmd extlinux || is_have_cmd syslinux; then
-@@ -2097,23 +2083,19 @@
+@@ -2097,23 +2069,19 @@
  }
  
  assert_username_valid() {
@@ -218,7 +261,7 @@
  }
  
  # trans.sh 有同名方法
-@@ -2138,27 +2120,6 @@
+@@ -2138,27 +2106,6 @@
      return 1
  }
  
@@ -246,7 +289,7 @@
  
  prompt_password() {
      echo >&2
-@@ -2232,11 +2193,16 @@
+@@ -2232,11 +2179,16 @@
      # 红帽把它 backport 到了 centos7 的 python2 上
      # 在其它发行版的 python2 上运行会出错
      elif is_have_cmd yum && is_have_cmd python2; then
@@ -265,7 +308,7 @@
  
      # yescrypt
      # 旧系统不支持，先不管
-@@ -2358,6 +2324,7 @@
+@@ -2358,6 +2310,7 @@
  
  # TODO: 单网卡多IP
  collect_netconf() {
@@ -273,7 +316,7 @@
      if is_in_windows; then
          convert_net_str_to_array() {
              config=$1
-@@ -2506,14 +2473,20 @@
+@@ -2506,14 +2459,20 @@
          # default nhid 4011550343 via fe80::fc00:5ff:fe3d:2714 dev enp1s0 proto ra metric 1024 expires 1504sec pref medium
  
          for v in 4 6; do
@@ -297,7 +340,16 @@
                  primary_addr=$(echo "$all_addrs" | head -1)
  
                  # IPv6: 用 ip route get 让内核返回正确的源 IP，指定 dev 避免 tun/warp 干扰
-@@ -3006,6 +2979,7 @@
+@@ -2767,7 +2726,7 @@
+     local extract_dir=$3
+ 
+     install_pkg tar xz
+-    is_in_china && mirror=http://mirror.nju.edu.cn/alpine || mirror=https://dl-cdn.alpinelinux.org/alpine
++    is_in_china && mirror=https://mirror.nju.edu.cn/alpine || mirror=https://dl-cdn.alpinelinux.org/alpine
+     package_apk=$(curl -L $mirror/v$alpine_ver/main/$basearch/ | grep -oP "$package-[^-]*-[^-]*\.apk" | sort -u)
+     if ! [ "$(wc -l <<<"$package_apk")" -eq 1 ]; then
+         error_and_exit "find no/multi apks."
+@@ -3006,6 +2965,7 @@
      # https://answers.launchpad.net/ubuntu/+question/249456
      # https://salsa.debian.org/installer-team/rootskel/-/blob/master/src/lib/debian-installer-startup.d/S02module-params?ref_type=heads
      for key in confhome hold force_boot_mode force_cn cloud_image no_cloud_kernel main_disk \
@@ -305,7 +357,7 @@
          force_old_windows_setup no_auto_drivers no_lockout_threshold \
          elts deb_mirror \
          username ssh_port rdp_port allow_ping; do
-@@ -3741,7 +3715,12 @@
+@@ -3741,7 +3701,12 @@
  }
  
  get_ip_conf_cmd() {
@@ -319,7 +371,7 @@
      is_in_china && is_in_china=true || is_in_china=false
  
      sh=/initrd-network.sh
-@@ -3811,10 +3790,11 @@
+@@ -3811,10 +3776,11 @@
      # hack 3 网络配置
      # alpine 根据 MAC_ADDRESS 判断是否有网络
      # https://github.com/alpinelinux/mkinitfs/blob/c4c0115f9aa5aa8884c923dc795b2638711bdf5c/initramfs-init.in#L914
@@ -332,7 +384,7 @@
          MAC_ADDRESS=1
          return
  EOF
-@@ -3892,8 +3872,10 @@
+@@ -3892,8 +3858,10 @@
  
      # shellcheck disable=SC2046
      # nonmatching 是精确匹配路径
@@ -345,7 +397,7 @@
  
      curl -Lo $initrd_dir/trans.sh $confhome/trans.sh
      if ! grep -iq "$SCRIPT_VERSION" $initrd_dir/trans.sh; then
-@@ -3906,10 +3888,15 @@
+@@ -3906,10 +3874,15 @@
      chmod a+x $initrd_dir/trans.sh $initrd_dir/initrd-network.sh
  
      # 保存配置
@@ -363,7 +415,7 @@
          save_password $initrd_dir/configs
      fi
  
-@@ -3963,7 +3950,20 @@
+@@ -3963,7 +3936,20 @@
      # -c    Identical to "-H newc", use the new (SVR4)
      #       portable format.If you wish the old portable
      #       (ASCII) archive format, use "-H odc" instead.
@@ -385,7 +437,7 @@
      cd - >/dev/null
  }
  
-@@ -4516,6 +4516,579 @@
+@@ -4516,6 +4502,583 @@
  
  # 整理参数
  
@@ -526,12 +578,16 @@
 +}
 +
 +arch_networkd_static() {
-+    local dir=$1 nic=$2 mac=$3 addr=$4 gateway=$5 f
++    local dir=$1 nic=$2 mac=$3 addr=$4 gateway=$5 f d
 +    local -a files=()
 +    [[ -n "$nic" && -n "$mac" && -d "$dir" && -r "$dir" && -x "$dir" ]] || return 1
++    for d in "$dir"/*.network.d; do
++        [[ -e "$d" || -L "$d" ]] && return 1
++    done
 +    for f in "$dir"/*.network; do
 +        [[ -e "$f" || -L "$f" ]] || continue
 +        [[ -f "$f" && -r "$f" ]] || return 1
++        [[ -e "$f.d" || -L "$f.d" ]] && return 1
 +        files+=("$f")
 +    done
 +    (( ${#files[@]} > 0 )) || return 1
@@ -584,10 +640,10 @@
 +        section == "Match" {
 +            if (key == "Name") {
 +                if (val == nic) file_matched = 1
-+                else if (val ~ /[*?!|[:space:]]/) file_bad = 1
++                else file_bad = 1
 +            } else if (key == "MACAddress" || key == "PermanentMACAddress") {
 +                if (tolower(val) == mac) file_matched = 1
-+                else if (val ~ /[*?!|[:space:]]/) file_bad = 1
++                else file_bad = 1
 +            } else if (val ~ /^!/) {
 +                file_bad = 1
 +            }
@@ -865,8 +921,8 @@
 +        chosen=$xda
 +    else
 +        install_pkg findmnt
-+        if ! chosen=$(resolve_mount_unique_disk /); then
-+            rc=$?
++        chosen=$(resolve_mount_unique_disk /) || rc=$?
++        if (( rc != 0 )); then
 +            case "$rc" in
 +                10) error_and_exit '无法确认根文件系统设备。' ;;
 +                11) error_and_exit '无法唯一确认根文件系统，请明确指定 --target-disk。' ;;
@@ -907,15 +963,15 @@
 +        IFS= read -s -rp "再次输入确认密码: " p2 < /dev/tty || error_and_exit '无法读取确认密码。'
 +        printf '\n'
 +        if [[ -z "$p1" || "$p1" != "$p2" ]]; then
-+            printf '✘ 两次密码输入不匹配或为空，请重新输入\n' >&2
++            printf '✗ 两次密码输入不匹配或为空，请重新输入\n' >&2
 +            continue
 +        fi
 +        if [[ "$p1" == *$'\n'* || "$p1" == *$'\r'* ]]; then
-+            printf '✘ sudo 密码不能包含换行或回车，请重新输入\n' >&2
++            printf '✗ sudo 密码不能包含换行或回车，请重新输入\n' >&2
 +            continue
 +        fi
 +        if ! (LC_ALL=C; (( ${#p1} <= 256 ))); then
-+            printf '✘ sudo 密码不能超过 256 字节，请重新输入\n' >&2
++            printf '✗ sudo 密码不能超过 256 字节，请重新输入\n' >&2
 +            continue
 +        fi
 +        TARGET_PASSWORD="$p1"
@@ -932,7 +988,7 @@
 +        done < "$AUTH_KEY_FILE"
 +    fi
 +    if [[ -n "$DEFAULT_KEY" ]]; then
-+        printf '\n→ 检测到宿主有效 Ed25519 公钥：\n%s\n' "$DEFAULT_KEY"
++        printf '\n∘ 检测到宿主有效 Ed25519 公钥：\n%s\n' "$DEFAULT_KEY"
 +    fi
 +
 +    TARGET_SSH_KEY=""
@@ -945,7 +1001,7 @@
 +        fi
 +        TARGET_SSH_KEY=$(printf '%s' "$TARGET_SSH_KEY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
 +        valid_ed25519_key "$TARGET_SSH_KEY" && break
-+        printf '✘ 公钥无效（必须为 ssh-ed25519 格式），请重新输入\n' >&2
++        printf '✗ 公钥无效（必须为 ssh-ed25519 格式），请重新输入\n' >&2
 +    done
 +
 +    # 4. SSH 端口
@@ -965,8 +1021,12 @@
  # 第一遍扫描
  # 验证要安装的系统和版本
  # 并处理通用参数
-@@ -4531,8 +5104,7 @@
-         usage_and_exit
+@@ -4528,11 +5091,10 @@
+ while true; do
+     case "$1" in
+     -h | --help)
+-        usage_and_exit
++        usage_and_exit 0
          ;;
      -x | --debug)
 -        set -x
@@ -975,7 +1035,7 @@
          ;;
      --force-cn)
          # 仅为了方便测试
-@@ -4541,7 +5113,12 @@
+@@ -4541,7 +5103,12 @@
          ;;
      --)
          shift
@@ -988,7 +1048,7 @@
          break
          ;;
      *)
-@@ -4555,10 +5132,10 @@
+@@ -4555,10 +5122,10 @@
  # wmic 随时会用到
  # wmic 需要下载 wmic.ps1，需要从 confhome 得到，要先将 confhome 改成国内
  # 而 wmic.ps1 又放在 $tmp 目录，因此要先创建临时目录
@@ -1001,7 +1061,7 @@
  
  if [ "$distro" = reset ]; then
      reset_and_exit
-@@ -4567,6 +5144,7 @@
+@@ -4567,6 +5134,7 @@
  # 安装必备组件
  install_pkg curl grep
  
@@ -1009,7 +1069,7 @@
  # 第二遍扫描
  # 根据 distro 处理参数
  if ! OPTS2_STR=$(
-@@ -4640,28 +5218,23 @@
+@@ -4640,28 +5208,23 @@
              error "$1"
              cat <<EOF
  Available options:
@@ -1041,7 +1101,7 @@
              if [[ "$(to_lower <<<"$2")" = http* ]]; then
                  key_url=$2
              else
-@@ -4674,13 +5247,13 @@
+@@ -4674,13 +5237,13 @@
                  [ -n "$user" ] || ssh_key_error_and_exit "Need a username for $site"
                  key_url="https://$site.com/$user.keys"
              fi
@@ -1057,7 +1117,7 @@
                  ssh_key=$2
              else
                  # 视为路径
-@@ -4694,7 +5267,7 @@
+@@ -4694,7 +5257,7 @@
          esac
  
          # 检查 key 格式
@@ -1066,7 +1126,7 @@
              ssh_key_error_and_exit "SSH Key/File/Url \"$2\" is invalid."
          fi
  
-@@ -4709,7 +5282,7 @@
+@@ -4709,7 +5272,7 @@
          shift 2
          ;;
      --ssh-port)
@@ -1075,7 +1135,7 @@
          ssh_port=$2
          shift 2
          ;;
-@@ -4761,7 +5334,8 @@
+@@ -4761,7 +5324,8 @@
          shift 2
          ;;
      --target-disk)
@@ -1085,7 +1145,7 @@
          if ! [ -b "/dev/$xda" ]; then
              error_and_exit "Can't not find Disk $2."
          fi
-@@ -4816,7 +5390,7 @@
+@@ -4816,7 +5380,7 @@
  verify_os_args
  
  # 用户名密码
@@ -1094,7 +1154,7 @@
      need_prompt_username=false
      need_prompt_password=false
      if [ -z "$username" ]; then
-@@ -4866,6 +5440,13 @@
+@@ -4866,6 +5430,13 @@
      ;;
  esac
  
@@ -1108,15 +1168,37 @@
  # 检查内存
  # 会用到 wmic，因此要在设置国内 confhome 后使用
  check_ram
-@@ -4918,6 +5499,7 @@
+@@ -4899,6 +5470,13 @@
+ # 一切就绪，正式下载内核和添加引导项
+ # 先删除之前的启动项，再设置 trap
+ # 暂时不用 trap，因为 bat 下无效
++if [ "$distro" = arch ]; then
++    info download vmlnuz and initrd
++    curl -Lo "$tmp/reinstall-vmlinuz" "$nextos_vmlinuz"
++    install -m 0600 -- /dev/null "$tmp/reinstall-initrd"
++    curl -Lo "$tmp/reinstall-initrd" "$nextos_initrd"
++    [ -s "$tmp/reinstall-vmlinuz" ] && [ -s "$tmp/reinstall-initrd" ] || error_and_exit '救援内核或 initrd 下载为空。'
++fi
+ remove_exist_reinstall
+ # trap 'reset_and_exit true' SIGINT
+ 
+@@ -4917,8 +5495,13 @@
+ else
      # 下载 nextos 内核
      info download vmlnuz and initrd
-     curl -Lo /reinstall-vmlinuz $nextos_vmlinuz
-+    if [ "$distro" = arch ]; then install -m 0600 -- /dev/null /reinstall-initrd; fi
-     curl -Lo /reinstall-initrd $nextos_initrd
+-    curl -Lo /reinstall-vmlinuz $nextos_vmlinuz
+-    curl -Lo /reinstall-initrd $nextos_initrd
++    if [ "$distro" = arch ]; then
++        mv -f -- "$tmp/reinstall-vmlinuz" /reinstall-vmlinuz
++        mv -f -- "$tmp/reinstall-initrd" /reinstall-initrd
++    else
++        curl -Lo /reinstall-vmlinuz $nextos_vmlinuz
++        curl -Lo /reinstall-initrd $nextos_initrd
++    fi
      if is_use_firmware; then
          curl -Lo /reinstall-firmware $nextos_firmware
-@@ -5015,6 +5597,12 @@
+     fi
+@@ -5015,6 +5598,12 @@
          echo "$target_cfg"
          extlinux_dir="$(dirname "$target_cfg")"
  
@@ -1129,7 +1211,7 @@
          # 不起作用
          # 好像跟 extlinux --once 有冲突
          sed -i "/^MENU HIDDEN/d" "$target_cfg"
-@@ -5033,16 +5621,17 @@
+@@ -5033,16 +5622,17 @@
          # 设置重启引导项
          extlinux --once=reinstall $extlinux_dir
  
@@ -1153,7 +1235,7 @@
          # 添加条目
          del_empty_lines <<EOF | tee -a "$target_cfg"
  $BOOT_ENTEY_START_MARK
-@@ -5058,13 +5647,6 @@
+@@ -5058,13 +5648,6 @@
          sed -i "/^default_entry:/d" "$target_cfg"
          echo "default_entry: $(get_entry_name)" | insert_into_file "$target_cfg" head
  
@@ -1167,7 +1249,7 @@
      else
          # cloudcone 从光驱的 grub 启动，再加载硬盘的 grub.cfg
          # menuentry "Grub 2" --id grub2 {
-@@ -5214,48 +5796,49 @@
+@@ -5214,48 +5797,49 @@
  if [ "$distro" = netboot.xyz ]; then
      warn false '********** 警告 Warning **********'
      warn false '重启后会进入 netboot.xyz。'
@@ -1635,7 +1717,7 @@
          find_xda
      fi
  
-@@ -5257,22 +5476,35 @@
+@@ -5257,22 +5476,36 @@
  rm -f /etc/runlevels/default/local
  
  # 提取变量
@@ -1660,6 +1742,7 @@
 +
 +require_arch_rescue_credentials() {
 +    [ -s /configs/ssh_keys ] && [ ! -e /configs/password-plaintext ] && [ ! -L /configs/password-plaintext ] &&
++        grep -Eq '^ssh-ed25519 [A-Za-z0-9+/]+=*([[:space:]].*)?$' /configs/ssh_keys &&
 +        read_arch_password_hash >/dev/null || error_and_exit 'Missing or invalid confirmed Arch login key or sudo password.'
 +}
 +

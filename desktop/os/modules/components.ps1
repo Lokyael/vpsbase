@@ -2,45 +2,17 @@
 <#
 .SYNOPSIS
     消费级预装与废弃系统组件裁剪基线
-
 .DESCRIPTION
-    Windows 11 消费级预装应用卸载、废弃按需功能 (FOD) 剥离与过时 CBS 可选特性裁剪模块。
-    1. 专为 PowerShell 7+ (pwsh) 编写，遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)。
-    2. 批量清理 31 项消费级 UWP 预装应用（Xbox 全套、Copilot、Clipchamp、DevHome、新闻天气、Solitaire 等）。
-    3. 移除明确不使用的 10 项按需功能（含经典 WMP、文档查看、OpenSSH Server、OneSync、Fax/Scan 与旧 Quick Assist）。
-    4. 禁用 8 项淘汰 CBS 可选特性 (SMBv1、PSv2、Telnet、TFTP 等)。
-    5. 禁用系统保留存储 (DISM Reserved Storage)，释放 7GB+ 固态磁盘物理空间。
-    6. 禁用存储感知企业组策略 (Storage Sense)，避免后台静默删除文件与云端脱水。
-    7. 配置不新增 UEFI 锁的 LSA 保护，并关闭 WDigest 明文凭据缓存。
-    8. 启用 Windows Defender ASR Office 防衍生子进程规则。
-    9. 卸载微软照片预装应用 (Photos)。
-    10. 在 Windows 11 专业版 en-US 上移除 Edge 浏览器及当前用户数据，保留完整 Evergreen WebView2、共享引擎与自动更新组件（卸载解锁采用社区机制）。
-
+    移除受控清单内消费级 Appx/预配包、FOD 按需功能、可选特性、OneDrive（保留含个人文件目录）与 Edge（保留 Evergreen WebView2），
+    并收敛 LSA 凭据保护（RunAsPPL=2）与 Office 子进程 ASR 规则。
 .PARAMETER Action
-    操作模式:
-    - Sync  : 增量收敛加固 (默认，仅修复实机偏离项，保持合规项不动)
-    - Check : 状态体检巡检 (只读诊断受控属性对比，零写入安全退出)
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行单向收敛。
-
-.EXAMPLE
-    # 只读体检巡检
-    pwsh -File .\desktop\os\modules\components.ps1 -Action Check
-
-    # 交互式检查与加固
-    pwsh -File .\desktop\os\modules\components.ps1
-
-    # 无交互一键全量对齐
-    pwsh -File .\desktop\os\modules\components.ps1 -Yes
+    操作模式：Sync（默认）、Check（只读）。
 #>
 
 [CmdletBinding()]
 param(
     [ValidateSet("Sync", "Check")]
-    [string]$Action = "Sync",
-
-    [switch]$Yes
+    [string]$Action = "Sync"
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,20 +20,18 @@ $ErrorActionPreference = "Stop"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】此脚本针对 PowerShell 7 (pwsh) 现代运行时深度定制，严禁在 Windows PowerShell 5.1 下执行！"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
     throw "【权限错误】此脚本必须以管理员身份运行！请右键 pwsh 选择 [以管理员身份运行] 后重新执行。"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$consoleUser] 不一致！为防配置污染，请直接在桌面登录用户会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 # ==============================================================================
@@ -113,6 +83,14 @@ function Get-RegVal {
 function Test-RegDword {
     param([string]$Path, [string]$Name, [int]$ExpectedValue)
     return (Get-RegVal $Path $Name) -eq "$ExpectedValue" -and (Get-RegKind $Path $Name) -eq 'DWord'
+}
+
+function Format-RegDwordActual {
+    param([string]$Path, [string]$Name, [int]$ExpectedValue)
+    $val = Get-RegVal $Path $Name
+    $kind = Get-RegKind $Path $Name
+    if ($val -eq "$ExpectedValue" -and $kind -ne 'DWord') { return "$val ($kind)" }
+    return $val
 }
 
 # Edge 浏览器仅纳管 Stable 系统安装；共享引擎与更新器由原厂维护。
@@ -169,10 +147,17 @@ function Get-EdgeBrowserInventory {
             $key = Join-Path $hive $relative
             if (-not (Test-Path -LiteralPath $key)) { continue }
             $commandKey = Join-Path $key 'shell\open\command'
-            $command = if (Test-Path -LiteralPath $commandKey) {
-                (Get-ItemProperty -LiteralPath $commandKey -ErrorAction Stop).'(default)'
-            } else { (Get-ItemProperty -LiteralPath $key -ErrorAction Stop).'(default)' }
-            if (Test-EdgeBrowserReference $command) { $registryKeys.Add($key) }
+            $owned = $false
+            if (Test-Path -LiteralPath $commandKey) {
+                $command = [string](Get-ItemProperty -LiteralPath $commandKey -ErrorAction Stop).'(default)'
+                $owned = Test-EdgeBrowserServiceReference $command
+            } else {
+                $exePath = ([string](Get-ItemProperty -LiteralPath $key -ErrorAction Stop).'(default)').Trim().Trim('"')
+                if ([IO.Path]::IsPathFullyQualified($exePath)) {
+                    try { $owned = Test-EdgeBrowserReference ([IO.Path]::GetFullPath($exePath)) } catch { $owned = $false }
+                }
+            }
+            if ($owned) { $registryKeys.Add($key) }
         }
     }
     $values = [Collections.Generic.List[object]]::new()
@@ -183,10 +168,11 @@ function Get-EdgeBrowserInventory {
             if (-not (Test-Path -LiteralPath $key)) { continue }
             $props = Get-ItemProperty -LiteralPath $key -ErrorAction Stop
             foreach ($p in $props.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' }) {
-                $owned = Test-EdgeBrowserReference ([string]$p.Value)
-                if ($relative -eq 'RegisteredApplications') {
-                    $owned = $p.Name -eq 'Microsoft Edge' -and
+                $owned = if ($relative -eq 'RegisteredApplications') {
+                    $p.Name -eq 'Microsoft Edge' -and
                         [string]$p.Value -eq 'Software\Clients\StartMenuInternet\Microsoft Edge\Capabilities'
+                } else {
+                    Test-EdgeBrowserServiceReference ([string]$p.Value)
                 }
                 if ($owned) { $values.Add(@{ Path = $key; Name = $p.Name }) }
             }
@@ -263,12 +249,19 @@ function Invoke-EdgeBrowserRemoval {
         }
         $stubDir = Join-Path $env:SystemRoot 'SystemApps\Microsoft.MicrosoftEdge_8wekyb3d8bbwe'
         $stubFile = Join-Path $stubDir 'MicrosoftEdge.exe'
-        $createdDir = -not (Test-Path -LiteralPath $stubDir)
-        $createdFile = -not (Test-Path -LiteralPath $stubFile)
+        $createdDir = $false
+        $createdFile = $false
+        $primaryError = $null
         try {
             # 社区卸载解锁：临时提供旧版 Edge 占位文件，不覆盖既有对象。
-            if ($createdDir) { New-Item -ItemType Directory -Path $stubDir -ErrorAction Stop | Out-Null }
-            if ($createdFile) { New-Item -ItemType File -Path $stubFile -ErrorAction Stop | Out-Null }
+            if (-not (Test-Path -LiteralPath $stubDir)) {
+                New-Item -ItemType Directory -Path $stubDir -ErrorAction Stop | Out-Null
+                $createdDir = $true
+            }
+            if (-not (Test-Path -LiteralPath $stubFile)) {
+                New-Item -ItemType File -Path $stubFile -ErrorAction Stop | Out-Null
+                $createdFile = $true
+            }
             if (@(Get-Process -ErrorAction Stop | Where-Object ProcessName -eq 'msedge').Count -gt 0) {
                 throw 'Edge 在卸载前重新启动；请保存工作并退出后重试。'
             }
@@ -278,9 +271,24 @@ function Invoke-EdgeBrowserRemoval {
             }
             # Edge 卸载器在成功移除后仍可能返回 19；不单凭退出码判定，终态由下方清单核验。
             if ($process.ExitCode -notin @(0, 19)) { throw "Edge 卸载器退出码 $($process.ExitCode)；未达到受控终态。" }
+        } catch {
+            $primaryError = $_
+            throw
         } finally {
-            if ($createdFile -and (Test-Path -LiteralPath $stubFile)) { Remove-Item -LiteralPath $stubFile -Force -ErrorAction Stop }
-            if ($createdDir -and (Test-Path -LiteralPath $stubDir)) { [IO.Directory]::Delete($stubDir, $false) }
+            $cleanupErrors = [Collections.Generic.List[string]]::new()
+            if ($createdFile -and (Test-Path -LiteralPath $stubFile)) {
+                try { Remove-Item -LiteralPath $stubFile -Force -ErrorAction Stop } catch { $cleanupErrors.Add("清理占位文件失败: $($_.Exception.Message)") }
+            }
+            if ($createdDir -and (Test-Path -LiteralPath $stubDir)) {
+                try { [IO.Directory]::Delete($stubDir, $false) } catch { $cleanupErrors.Add("清理占位目录失败: $($_.Exception.Message)") }
+            }
+            if ($cleanupErrors.Count -gt 0) {
+                if ($null -ne $primaryError) {
+                    Write-Warning "Edge 卸载失败后的临时占位清理异常: $($cleanupErrors -join '; ')"
+                } else {
+                    throw "Edge 卸载后的临时占位清理失败：$($cleanupErrors -join '; ')"
+                }
+            }
         }
         $inventory = Get-EdgeBrowserInventory
         if ($inventory.Executables.Count -gt 0 -or $inventory.Registrations.Count -gt 0) {
@@ -289,14 +297,24 @@ function Invoke-EdgeBrowserRemoval {
     }
     $null = Get-WebView2Runtime
     foreach ($service in $inventory.Services) {
-        if ($service.State -ne 'Stopped') { Stop-Service -Name $service.Name -ErrorAction Stop }
+        if ($service.State -ne 'Stopped') {
+            $svcObj = Get-Service -Name $service.Name -ErrorAction Stop
+            if ($svcObj.Status -ne 'Stopped') {
+                if ($svcObj.Status -ne 'StopPending') {
+                    Stop-Service -InputObject $svcObj -NoWait -ErrorAction Stop
+                }
+                $svcObj.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [timespan]::FromSeconds(10))
+            }
+        }
+        $global:LASTEXITCODE = $null
         & sc.exe delete $service.Name
-        if ($LASTEXITCODE -ne 0) { throw "注销 Edge 专属服务失败：$($service.Name)" }
+        $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+        if ($exitCode -ne 0) { throw "注销 Edge 专属服务失败：$($service.Name) (退出码 $exitCode)" }
     }
     foreach ($task in $inventory.Tasks) {
         Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false -ErrorAction Stop
     }
-    foreach ($value in $inventory.RegistryValues) { Remove-ItemProperty -LiteralPath $value.Path -Name $value.Name -ErrorAction SilentlyContinue }
+    foreach ($value in $inventory.RegistryValues) { Remove-ItemProperty -LiteralPath $value.Path -Name $value.Name -ErrorAction Stop }
     foreach ($key in $inventory.RegistryKeys) { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction Stop }
     foreach ($file in $inventory.Files) { Remove-Item -LiteralPath $file -Recurse -Force -ErrorAction Stop }
     if (-not (Test-EdgeBrowserAbsent (Get-EdgeBrowserInventory))) { throw 'Edge 受控残留未清理完毕。' }
@@ -442,9 +460,18 @@ $Rules = @(
                 "SMB1Protocol", "MicrosoftWindowsPowerShellV2Root", "MicrosoftWindowsPowerShellV2",
                 "TelnetClient", "TFTP", "SimpleTCP", "TIFFIFilter", "WCF-NonHTTP-Activation"
             )
-            $enabled = @(Get-WindowsOptionalFeature -Online -ErrorAction Stop | Where-Object { ($cbsFeatures -contains $_.FeatureName) -and ($_.State -eq 'Enabled') })
-            $isPass = ($enabled.Count -eq 0)
-            $actualNames = if ($isPass) { "0 项启用" } else { ($enabled | ForEach-Object { $_.FeatureName }) -join ', ' }
+            $knownStates = @('Enabled', 'Disabled', 'DisabledWithPayloadRemoved', 'DisablePending', 'EnablePending', 'Superseded')
+            $compliantStates = @('Disabled', 'DisabledWithPayloadRemoved')
+            $matched = @(Get-WindowsOptionalFeature -Online -ErrorAction Stop | Where-Object { $cbsFeatures -contains $_.FeatureName })
+            foreach ($f in $matched) {
+                $st = [string]$f.State
+                if ([string]::IsNullOrWhiteSpace($st) -or $st -notin $knownStates) {
+                    throw "CBS 可选特性 [$($f.FeatureName)] 状态无法确认：$st"
+                }
+            }
+            $nonCompliant = @($matched | Where-Object { ([string]$_.State) -notin $compliantStates })
+            $isPass = ($nonCompliant.Count -eq 0)
+            $actualNames = if ($isPass) { "0 项启用" } else { ($nonCompliant | ForEach-Object { "$($_.FeatureName) ($($_.State))" }) -join ', ' }
             return @{
                 Actual      = $actualNames
                 Expected    = "0 项启用 (全部禁用)"
@@ -456,6 +483,7 @@ $Rules = @(
                 "SMB1Protocol", "MicrosoftWindowsPowerShellV2Root", "MicrosoftWindowsPowerShellV2",
                 "TelnetClient", "TFTP", "SimpleTCP", "TIFFIFilter", "WCF-NonHTTP-Activation"
             )
+            $compliantStates = @('Disabled', 'DisabledWithPayloadRemoved')
             $features = @(Get-WindowsOptionalFeature -Online -ErrorAction Stop)
             foreach ($c in $cbsFeatures) {
                 $feat = $features | Where-Object FeatureName -eq $c
@@ -467,10 +495,10 @@ $Rules = @(
                 }
             }
             $after = @(Get-WindowsOptionalFeature -Online -ErrorAction Stop | Where-Object {
-                ($cbsFeatures -contains $_.FeatureName) -and ($_.State -eq 'Enabled')
+                ($cbsFeatures -contains $_.FeatureName) -and (([string]$_.State) -notin $compliantStates)
             })
             if ($after.Count -gt 0) {
-                throw "CBS 可选特性禁用后尚未达到终态：$($after.FeatureName -join ', ')"
+                throw "CBS 可选特性禁用后尚未达到终态：$((@($after | ForEach-Object { "$($_.FeatureName) ($($_.State))" })) -join ', ')"
             }
         }
     },
@@ -501,8 +529,8 @@ $Rules = @(
         Purpose = "组策略级关闭存储感知静默删除用户下载文件或脱水云端文档的行为，保持数据受控"
         Impact  = "不再使用 Storage Sense 自动清理临时文件或回收站；该功能默认并不自动清理下载文件，云内容脱水取决于配置"
         Check   = {
-            $val = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense" "AllowStorageSense"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense"
+            return @{ Actual = (Format-RegDwordActual $key "AllowStorageSense" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "AllowStorageSense" 0) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SOFTWARE\Policies\Microsoft\Windows\StorageSense" "AllowStorageSense" 0
@@ -514,8 +542,8 @@ $Rules = @(
         Purpose = "在 Windows 11 22H2 及以后启用 LSA 保护，不新增固件锁"
         Impact  = "需重启；可能影响不兼容的认证插件。只核验配置值，不证明运行态保护，不解除已有 UEFI 锁"
         Check   = {
-            $value = Get-RegVal 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'RunAsPPL'
-            return @{ Actual = $value; Expected = '2 (配置值，运行态待验)'; IsCompliant = (Test-RegDword 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'RunAsPPL' 2) }
+            $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+            return @{ Actual = (Format-RegDwordActual $key 'RunAsPPL' 2); Expected = '2 (配置值，运行态待验)'; IsCompliant = (Test-RegDword $key 'RunAsPPL' 2) }
         }
         Apply   = {
             Set-RegDword 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' 'RunAsPPL' 2
@@ -528,8 +556,8 @@ $Rules = @(
         Purpose = "禁止 Windows 在内核内存中保留旧式 WDigest 协议的明文密码副本，消除内存明文泄漏隐患"
         Impact  = "现代网络认证完全兼容，零负面影响"
         Check   = {
-            $val = Get-RegVal "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest" "UseLogonCredential"
-            return @{ Actual = $val; Expected = "0"; IsCompliant = ($val -eq "0") }
+            $key = "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest"
+            return @{ Actual = (Format-RegDwordActual $key "UseLogonCredential" 0); Expected = "0"; IsCompliant = (Test-RegDword $key "UseLogonCredential" 0) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest" "UseLogonCredential" 0
@@ -584,8 +612,9 @@ $Rules = @(
         Purpose = "使用官方 WebView2 更新策略允许 Evergreen 自动更新，保留共享更新器、任务与服务"
         Impact  = "更新由 Microsoft Edge Update 调度；策略值不证明更新服务健康，运行文件存在也不等于依赖应用渲染验收通过"
         Check   = {
-            $value = Get-RegVal 'HKLM:\SOFTWARE\Policies\Microsoft\EdgeUpdate' 'Update{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-            return @{ Actual = $value; Expected = '1'; IsCompliant = ($value -eq '1') }
+            $key = 'HKLM:\SOFTWARE\Policies\Microsoft\EdgeUpdate'
+            $name = 'Update{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+            return @{ Actual = (Format-RegDwordActual $key $name 1); Expected = '1'; IsCompliant = (Test-RegDword $key $name 1) }
         }
         Apply   = {
             Set-RegDword 'HKLM:\SOFTWARE\Policies\Microsoft\EdgeUpdate' 'Update{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' 1
@@ -603,7 +632,7 @@ $Rules = @(
 # 阶段 1: Plan & Diff
 Write-Host "`n====================================================================" -ForegroundColor Cyan
 Write-Host "  消费级预装与废弃系统组件裁剪巡检 (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查")) -ForegroundColor DarkGray
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查" -f $Action) -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 $AuditBoard = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -629,11 +658,11 @@ foreach ($rule in $Rules) {
     $expectedStr = "$($res.Expected)"
 
     $AuditBoard.Add([PSCustomObject]@{
-        状态     = if ($isPass) { " ✔" } else { " ▲" }
+        状态     = if ($isPass) { " ✓" } else { " ◊" }
         规则     = $rule.Name
         实机     = $actualStr
         基线     = $expectedStr
-        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✔ 合规" } else { "✘ 偏离" }
+        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✓ 合规" } else { "✗ 偏离" }
     })
 
     if (-not $isPass -and -not $res.IsUnknown) {
@@ -645,7 +674,7 @@ foreach ($rule in $Rules) {
     }
 }
 
-Write-Host "`n▶ [巡检看板] 系统组件裁剪原子受控属性审计清单:" -ForegroundColor Cyan
+Write-Host "`n↦ [巡检看板] 系统组件裁剪原子受控属性审计清单:" -ForegroundColor Cyan
 $AuditBoard | Select-Object 状态, 规则, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
 
 if ($probeErrors.Count -gt 0) {
@@ -654,44 +683,42 @@ if ($probeErrors.Count -gt 0) {
 
 $driftCount = $PendingItems.Count
 if ($driftCount -eq 0) {
-    Write-Host "✔ [状态合规] 消费级预装与废弃系统组件全部合规，无需调整。`n" -ForegroundColor Green
+    Write-Host "✓ [状态合规] 消费级预装与废弃系统组件全部合规，无需调整。`n" -ForegroundColor Green
     return
 }
 
-Write-Host ("▲ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
+Write-Host ("◊ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
 
 if ($Action -eq "Check") {
-    Write-Host "○ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
+    Write-Host "∅ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
     return
 }
 
 # 阶段 2: Gate (Shift-Left: 目的与影响结构化直出)
-if (-not $Yes) {
-    Write-Host "`n▶ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
-    Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
-    $idx = 1
-    foreach ($p in $PendingItems) {
-        Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
-        Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
-        Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
-        Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
-        $idx++
-    }
+Write-Host "`n↦ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
+Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
+$idx = 1
+foreach ($p in $PendingItems) {
+    Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
+    Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
+    Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
+    Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
+    $idx++
+}
 
-    $gateInput = (Read-Host "`n确认对齐上述 $driftCount 项组件裁剪基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
-    if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
-    if ($gateInput -match '^[Qq]$') {
-        Write-Host "[-] 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
-        return
-    }
-    if ($gateInput -match '^[Nn]') {
-        Write-Host "[-] 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
-        return
-    }
+$gateInput = (Read-Host "`n确认对齐上述 $driftCount 项组件裁剪基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
+if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
+if ($gateInput -match '^[Qq]$') {
+    Write-Host "∅ 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
+    return
+}
+if ($gateInput -match '^[Nn]') {
+    Write-Host "∅ 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
+    return
 }
 
 # 阶段 3: Apply
-Write-Host "`n▶ 正在单向对齐系统组件裁剪基线..." -ForegroundColor Cyan
+Write-Host "`n↦ 正在单向对齐系统组件裁剪基线..." -ForegroundColor Cyan
 $appliedCount = 0
 $failedRules = [Collections.Generic.List[string]]::new()
 
@@ -714,6 +741,6 @@ if ($failedRules.Count -gt 0) {
 
 # 阶段 4: Report
 Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host ("  ✔ [组件裁剪完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
+Write-Host ("  ✓ [组件裁剪完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
 Write-Host "====================================================================`n" -ForegroundColor Green
 return

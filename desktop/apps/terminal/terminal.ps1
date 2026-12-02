@@ -1,47 +1,15 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 <#
 .SYNOPSIS
     Windows Terminal 与现代 PowerShell 7 终端底座
-
 .DESCRIPTION
-    Windows Terminal 生产力终端底座与现代 PowerShell 7 (pwsh) 统筹编排工具。
-    1. 专为 PowerShell 7+ (pwsh) 编写，遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)。
-    2. 深度纳管 Windows Terminal 全局生产力策略：
-       - 默认 Shell 绑定为 PowerShell 7 (pwsh) 为唯一受控现代 Shell；
-       - 默认启动路径自适应绑定工程活动区 (D:\act 优先)；
-       - 固化亚克力磨砂 (Acrylic)、历史行数扩容 (20,000 行)、选中即复制与平滑关闭确认；
-       - 探测并注入工作站等宽字体基线 (Maple Mono NL NFMono CN)；
-       - 隐藏 Azure Cloud Shell、旧版 Windows PowerShell 5.1 与 CMD 等系统干扰项。
-    3. PowerShell 7 统一集成与 Terminal Profile 纳管：
-       - PowerShell 7 (pwsh): 优先探测 Scoop 持久化路径，注入 -NoLogo 与遥测禁用；
-       - 菜单 newTabMenu 纯化收敛为唯一默认生产力终端。
-    4. 终端交互体验基线对齐：
-       - pwsh: 固化 $PROFILE 的 PSReadLine 前缀回溯、回溯去重、增量保存、超过 6 行多行仅内存保留与行内预测。
-
+    面向 Windows 11 预装 Windows Terminal 执行按片幂等调优：严格 1:1 四字重装配 Maple Mono NL NFMono CN 字体，
+    原子读写回读 settings.json 锁定 pwsh 7 与外观基线，并在 $PROFILE 维护 pwsh-history-search 托管块。
+    Check 只读；Sync 与 Uninstall 运行中阻断不强杀；Uninstall 对称剥离受控项并保留共享字体，经 HumanHandoff 输出手动移除命令。
 .PARAMETER Action
-    指定生命周期操作模式，可选值:
-    - Sync      : 增量对齐受控基线 (默认，缺失则装、偏离则修)
-    - Check     : 只查不改体检巡检 (只读比对受控属性 Diff)
-    - Uninstall : 恢复 Windows Terminal 默认配置，剥离托管配置块
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行流水线。
-
+    操作模式：Sync（默认）、Check、Uninstall。
 .PARAMETER Force
-    配合 Sync 使用，强制重新装配等宽字体并全量覆写终端与 PowerShell 7 配置块。
-
-.EXAMPLE
-    # 只查不改体检巡检
-    pwsh -File .\desktop\apps\terminal\terminal.ps1 -Action Check
-
-    # 交互式检查并应用工程基线
-    pwsh -File .\desktop\apps\terminal\terminal.ps1
-
-    # 强制重新覆写并对齐基线
-    pwsh -File .\desktop\apps\terminal\terminal.ps1 -Force
-
-    # 清洁卸载并剥离托管配置
-    pwsh -File .\desktop\apps\terminal\terminal.ps1 -Action Uninstall
+    配合 Sync 强制重跑字体、settings.json 与 $PROFILE 对齐。
 #>
 
 [CmdletBinding()]
@@ -49,7 +17,6 @@ param(
     [ValidateSet("Sync", "Check", "Uninstall")]
     [string]$Action = "Sync",
 
-    [switch]$Yes,
     [switch]$Force
 )
 
@@ -59,28 +26,23 @@ $ProgressPreference = "SilentlyContinue"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】本脚本已全面转向 PowerShell 7+ (pwsh)，不兼容旧版 Windows PowerShell 5.1。请使用 'pwsh' 执行本脚本。"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
-    throw "【权限错误】Windows Terminal 终端底座配置涉及系统级环境变量与文件关联，请在提升的管理员 pwsh 会话中执行！"
+    throw "【权限错误】Windows Terminal 终端底座配置涉及系统级字体注册，请在提升的管理员 pwsh 会话中执行！"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if (-not $consoleUser) { $consoleUser = $currentUser }
-
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】检测到终端运行身份 [$currentUser] 与当前桌面登录用户 [$consoleUser] 不一致！为防止将 Terminal 与 Shell 配置错误写入 [$currentUser] 账户，请直接在 [$consoleUser] 桌面会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 # ==============================================================================
 # 2. 内部路径嗅探与辅助函数
 # ==============================================================================
-$AppId        = "terminal"
 $AppName      = "Windows Terminal 现代终端底座"
 $scoopRoot    = if ($env:SCOOP -and (Test-Path $env:SCOOP)) { $env:SCOOP } else { "D:\prog\scoop" }
 
@@ -118,19 +80,89 @@ $pwshExe = $pwshCandidates | Where-Object { & $testInternalValid $_ } | Select-O
 
 $regHklm = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
 
-$testFontInstalled = {
-    $fontFile = Join-Path $env:SystemRoot "Fonts\MapleMonoNL-NFMono-CN-Regular.ttf"
-    if (Test-Path $fontFile) { return $true }
-    $hklm = Get-ItemProperty -Path $regHklm -ErrorAction SilentlyContinue
-    if ($hklm) {
-        $found = $hklm.PSObject.Properties | Where-Object {
-            ($_.Name -like "*Maple*Mono*NL*" -or $_.Name -like "*MapleMonoNL*") -and $_.Name -like "*CN*"
-        }
-        if ($found) { return $true }
+# 严格 1:1 四字重字体契约 (文件名 <-> HKLM Fonts 唯一规范显示名)
+$MapleFontSpec = [ordered]@{
+    'MapleMonoNL-NFMono-CN-Regular.ttf'    = 'Maple Mono NL NFMono CN (TrueType)'
+    'MapleMonoNL-NFMono-CN-Bold.ttf'       = 'Maple Mono NL NFMono CN Bold (TrueType)'
+    'MapleMonoNL-NFMono-CN-Italic.ttf'     = 'Maple Mono NL NFMono CN Italic (TrueType)'
+    'MapleMonoNL-NFMono-CN-BoldItalic.ttf' = 'Maple Mono NL NFMono CN Bold Italic (TrueType)'
+}
+
+function Test-ValidFontMagicBytes {
+    param([Parameter(Mandatory)][string]$FilePath)
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return $false }
+    $item = Get-Item -LiteralPath $FilePath -ErrorAction Stop
+    if ($item.Length -lt 12) { return $false }
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $buf = New-Object byte[] 4
+        if ($fs.Read($buf, 0, 4) -ne 4) { return $false }
+        $isTtf = ($buf[0] -eq 0x00 -and $buf[1] -eq 0x01 -and $buf[2] -eq 0x00 -and $buf[3] -eq 0x00)
+        $isOtf = ($buf[0] -eq 0x4F -and $buf[1] -eq 0x54 -and $buf[2] -eq 0x54 -and $buf[3] -eq 0x4F)
+        return ($isTtf -or $isOtf)
+    } finally {
+        $fs.Dispose()
     }
-    return $false
+}
+
+$testFontInstalled = {
+    $fontsDir = Join-Path $env:SystemRoot "Fonts"
+    $hklm = Get-ItemProperty -LiteralPath $regHklm -ErrorAction SilentlyContinue
+    if ($null -eq $hklm) { return $false }
+    foreach ($fileName in $MapleFontSpec.Keys) {
+        $fontFile = Join-Path $fontsDir $fileName
+        if (-not (Test-Path -LiteralPath $fontFile -PathType Leaf)) { return $false }
+        if ((Get-Item -LiteralPath $fontFile -ErrorAction Stop).Length -le 0) { return $false }
+        $regName = $MapleFontSpec[$fileName]
+        $prop = $hklm.PSObject.Properties[$regName]
+        if ($null -eq $prop -or [string]$prop.Value -ine $fileName) { return $false }
+    }
+    return $true
 }
 $hasMapleFont = (& $testFontInstalled)
+
+function Assert-AppStopped {
+    if (Get-Process -ErrorAction Stop | Where-Object ProcessName -in @('WindowsTerminal')) {
+        throw 'Windows Terminal 仍在运行，请保存终端会话并自行退出后重新执行。'
+    }
+}
+
+function Read-TerminalSettingsJson {
+    param([Parameter(Mandatory)][string]$Path)
+    $rawContent = [System.IO.File]::ReadAllText($Path, [System.Text.UTF8Encoding]::new($false))
+    if ([string]::IsNullOrWhiteSpace($rawContent)) {
+        throw "Windows Terminal 配置文件 [$Path] 内容为空，拒绝初始化或覆盖。"
+    }
+    $parsed = ConvertFrom-Json -InputObject $rawContent -NoEnumerate -Depth 100 -ErrorAction Stop
+    if ($parsed -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "Windows Terminal 配置文件 [$Path] 根结构必须为 JSON 对象。"
+    }
+    if ($null -ne $parsed.profiles -and $parsed.profiles -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "Windows Terminal 配置文件 [$Path] 的 profiles 字段必须为 JSON 对象。"
+    }
+    if ($null -ne $parsed.profiles -and $null -ne $parsed.profiles.list -and $parsed.profiles.list -isnot [array]) {
+        throw "Windows Terminal 配置文件 [$Path] 的 profiles.list 字段必须为 JSON 数组。"
+    }
+    return $parsed
+}
+
+function Write-TerminalSettingsJson {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][PSCustomObject]$Settings
+    )
+    $finalJsonStr = $Settings | ConvertTo-Json -Depth 100 -WarningAction Stop -ErrorAction Stop
+    $parent = Split-Path -Path ([IO.Path]::GetFullPath($Path)) -Parent
+    [void][IO.Directory]::CreateDirectory($parent)
+    $temporary = Join-Path $parent ('.settings-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [System.IO.File]::WriteAllText($temporary, $finalJsonStr, [System.Text.UTF8Encoding]::new($false))
+        [System.IO.File]::Move($temporary, $Path, $true)
+    } finally {
+        if ([System.IO.File]::Exists($temporary)) { [System.IO.File]::Delete($temporary) }
+    }
+    return (Read-TerminalSettingsJson -Path $Path)
+}
 
 function Invoke-DownloadFile {
     param(
@@ -142,7 +174,7 @@ function Invoke-DownloadFile {
     )
 
     $tool = Join-Path $PSScriptRoot "..\_shared\_aria2.ps1"
-    if (-not (Test-Path $tool)) {
+    if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
         throw "未在应用域定位到核心下载引擎: _aria2.ps1，请确保仓库完整性！"
     }
 
@@ -151,29 +183,35 @@ function Invoke-DownloadFile {
 
 function Install-MapleFontKit {
     Write-Host "[*] 正在从 assets 资产分支拉取工作站等宽字体预编译包 (Maple Mono NL NFMono CN)..." -ForegroundColor Cyan
-    $tempZip = Join-Path $env:TEMP "MapleMonoNL-autoinstall.zip"
+    $tempZip = Join-Path $env:TEMP ("MapleMonoNL-" + [Guid]::NewGuid().ToString("N") + ".zip")
     $tempSandboxDir = Join-Path $env:TEMP ("MapleMonoNL-" + [Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $tempSandboxDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $tempSandboxDir -Force -ErrorAction Stop | Out-Null
 
     try {
         # 工作站等宽字体定制编译产物 (托管于 assets 独立分支)
         $fontZipUrl = "https://raw.githubusercontent.com/Lokyael/vpsbase/assets/latest-maple-mono-nl.zip"
-        Invoke-DownloadFile -Url $fontZipUrl -OutFile $tempZip -Description "Maple Mono NL 等宽字体包" -TimeoutSec 300
-        Write-Host "   - 正在解包字体压缩包并筛选工作站等宽字体 (NL NFMono CN)..." -ForegroundColor Gray
-        Expand-Archive -Path $tempZip -DestinationPath $tempSandboxDir -Force
+        Invoke-DownloadFile -Url $fontZipUrl -OutFile $tempZip -Description "Maple Mono NL 等宽字体包" -MinBytes (1024 * 1024) -TimeoutSec 300
+        Write-Host "   - 正在解包字体压缩包并按四字重契约核验字体文件..." -ForegroundColor Gray
+        Expand-Archive -LiteralPath $tempZip -DestinationPath $tempSandboxDir -Force -ErrorAction Stop
 
-        $fontFiles = Get-ChildItem -Path $tempSandboxDir -Recurse -Include "*.ttf", "*.otf" |
-                     Where-Object { $_.Name -like "*MapleMonoNL*CN*.ttf" }
-
-        if (-not $fontFiles -or $fontFiles.Count -eq 0) {
-            $fontFiles = Get-ChildItem -Path $tempSandboxDir -Recurse -Include "*.ttf", "*.otf"
+        # 严格 1:1 匹配 4 个规范字重文件（不回退任意 .ttf/.otf）
+        $resolvedFonts = [ordered]@{}
+        foreach ($expectedName in $MapleFontSpec.Keys) {
+            $matches = @(Get-ChildItem -LiteralPath $tempSandboxDir -Recurse -File -ErrorAction Stop | Where-Object { $_.Name -ieq $expectedName })
+            if ($matches.Count -ne 1) {
+                throw "字体包未满足 4 字重规范契约：期望唯一文件 [$expectedName]，实际匹配 $($matches.Count) 个。"
+            }
+            if (-not (Test-ValidFontMagicBytes -FilePath $matches[0].FullName)) {
+                throw "字体文件魔数或体积校验失败: $($matches[0].FullName)"
+            }
+            $resolvedFonts[$expectedName] = $matches[0]
         }
-        if (-not $fontFiles -or $fontFiles.Count -eq 0) { throw "字体压缩包解包后未发现任何有效字体文件" }
 
         $fontsTargetDir = Join-Path $env:SystemRoot "Fonts"
-        $regPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
+        $regPath = $regHklm
 
-        Add-Type -TypeDefinition @"
+        if (-not ('FontManager' -as [type])) {
+            Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public class FontManager {
@@ -181,45 +219,43 @@ public class FontManager {
     public static extern int AddFontResource([In, MarshalAs(UnmanagedType.LPWStr)] string lpFileName);
     [DllImport("gdi32.dll", EntryPoint="RemoveFontResourceW", SetLastError=true)]
     public static extern int RemoveFontResource([In, MarshalAs(UnmanagedType.LPWStr)] string lpFileName);
-    [DllImport("user32.dll")]
-    public static extern int SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", SetLastError=true)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
 }
-"@ -ErrorAction SilentlyContinue
-
-        # 规范字体注册表 Typography 全名映射
-        $faceDisplayNames = @{
-            "Regular"    = "Maple Mono NL NFMono CN (TrueType)"
-            "Bold"       = "Maple Mono NL NFMono CN Bold (TrueType)"
-            "Italic"     = "Maple Mono NL NFMono CN Italic (TrueType)"
-            "BoldItalic" = "Maple Mono NL NFMono CN Bold Italic (TrueType)"
+"@ -ErrorAction Stop
         }
 
-        foreach ($f in $fontFiles) {
-            $dest = Join-Path $fontsTargetDir $f.Name
-            Copy-Item -Path $f.FullName -Destination $dest -Force -ErrorAction SilentlyContinue
+        foreach ($fileName in $MapleFontSpec.Keys) {
+            $srcFile = $resolvedFonts[$fileName]
+            $dest = Join-Path $fontsTargetDir $fileName
+            Copy-Item -LiteralPath $srcFile.FullName -Destination $dest -Force -ErrorAction Stop
 
-            $styleKey = "Regular"
-            if ($f.BaseName -match "BoldItalic$") { $styleKey = "BoldItalic" }
-            elseif ($f.BaseName -match "Bold$") { $styleKey = "Bold" }
-            elseif ($f.BaseName -match "Italic$") { $styleKey = "Italic" }
-
-            $regName = if ($faceDisplayNames.ContainsKey($styleKey)) { $faceDisplayNames[$styleKey] } else { "$($f.BaseName) (TrueType)" }
-            Set-ItemProperty -Path $regPath -Name $regName -Value $f.Name -Force -ErrorAction SilentlyContinue
-            Set-ItemProperty -Path $regPath -Name "$($f.BaseName) (TrueType)" -Value $f.Name -Force -ErrorAction SilentlyContinue
-            [FontManager]::AddFontResource($dest) | Out-Null
-        }
-        [FontManager]::SendMessage([IntPtr]0xffff, 0x001D, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-
-        for ($i = 0; $i -lt 10; $i++) {
-            if (& $testFontInstalled) { break }
-            Start-Sleep -Milliseconds 500
+            $regName = $MapleFontSpec[$fileName]
+            Set-ItemProperty -LiteralPath $regPath -Name $regName -Value $fileName -Force -ErrorAction Stop
+            $added = [FontManager]::AddFontResource($dest)
+            if ($added -le 0) {
+                throw "GDI 注册字体资源失败 (AddFontResourceW 返回 $added): $dest"
+            }
         }
 
-        Write-Host "  [+] Maple Mono NL NFMono CN 等宽字体基线已成功装配至系统字体库" -ForegroundColor Green
+        [UIntPtr]$sendResult = [UIntPtr]::Zero
+        [void][FontManager]::SendMessageTimeout([IntPtr]0xffff, 0x001D, [IntPtr]::Zero, [IntPtr]::Zero, 0x0002, 5000, [ref]$sendResult)
+
+        if (-not (& $testFontInstalled)) {
+            throw "Maple Mono NL NFMono CN 四字重字体安装后物理文件与 HKLM 注册表终态校验失败。"
+        }
+
+        Write-Host "  ✓ Maple Mono NL NFMono CN 四字重等宽字体已装配并通过终态核验" -ForegroundColor Green
         Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData '若 Windows Terminal 处于打开状态，请保存终端工作并自行退出、重新打开，使 DirectWrite 加载新字体。'
     } finally {
-        if (Test-Path $tempZip) { Remove-Item -Path $tempZip -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $tempSandboxDir) { Remove-Item -Path $tempSandboxDir -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $tempZip) {
+            try { Remove-Item -LiteralPath $tempZip -Force -ErrorAction Stop }
+            catch { Write-Warning "清理字体临时压缩包失败 [$tempZip]: $($_.Exception.Message)" }
+        }
+        if (Test-Path -LiteralPath $tempSandboxDir) {
+            try { Remove-Item -LiteralPath $tempSandboxDir -Recurse -Force -ErrorAction Stop }
+            catch { Write-Warning "清理字体临时解压目录失败 [$tempSandboxDir]: $($_.Exception.Message)" }
+        }
     }
 }
 
@@ -390,43 +426,87 @@ $GUID_AZURE  = @("{b453ae62-4e3d-5e58-b989-0a998ec441b3}", "{b453ae62-4e3d-5e58-
 $GUID_LEGACY = @("{61c54bbd-c2c6-5271-96e7-009a87ff44bf}", "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}")
 
 # ==============================================================================
-# 3. 独立流转分支：彻底清洁卸载 (-Action Uninstall)
+# 3. 独立流转分支：对称剥离受控配置 (-Action Uninstall)
 # ==============================================================================
 if ($Action -eq "Uninstall") {
-    if (-not $Yes) {
-        Write-Host "`n▲ [清洁卸载警示] 即将重置 Windows Terminal 托管配置并剥离 PowerShell 7 配置文件托管块！" -ForegroundColor Yellow
-        Write-Host "○ 【涉及的托管配置文件清单】:" -ForegroundColor Cyan
-        foreach ($d in $HighValueUserData) {
-            Write-Host ("   - {0}" -f $d) -ForegroundColor Gray
-        }
-        $confirm = (Read-Host "确认执行清洁卸载与基线剥离? [y/N]").Trim()
-        if ($confirm -notmatch '^(y|yes)$') {
-            Write-Host "[-] 用户已取消卸载操作，安全退出。`n" -ForegroundColor DarkGray
-            return
-        }
+    Assert-AppStopped
+
+    Write-Host "`n◊ [清洁卸载警示] 即将对称剥离 Windows Terminal 受控配置项与 PowerShell 7 配置文件托管块！" -ForegroundColor Yellow
+    Write-Host "∘ 【涉及的托管配置文件清单】:" -ForegroundColor Cyan
+    foreach ($d in $HighValueUserData) {
+        Write-Host ("   - {0}" -f $d) -ForegroundColor Gray
+    }
+    Write-Host "∘ 注：保留用户自定义 Profile、配色方案及共享系统字体（卸载后将核验字体并输出手动移除命令）。`n" -ForegroundColor DarkCyan
+    $confirm = (Read-Host "确认执行清洁卸载与基线剥离? [y/N]").Trim()
+    if ($confirm -notmatch '^(y|yes)$') {
+        Write-Host "∅ 用户已取消卸载操作，安全退出。`n" -ForegroundColor DarkGray
+        return
     }
 
-    Write-Host "`n▶ 正在剥离受控托管配置块..." -ForegroundColor Yellow
+    Assert-AppStopped
+    Write-Host "`n↦ 正在核验配置并对称剥离受控托管配置块..." -ForegroundColor Yellow
+
+    # 先预检 settings.json 合法性，防止 settings.json 损坏时已先改写 $PROFILE
+    $wtJsonUninstall = $null
+    $hasWtSettings = Test-Path -LiteralPath $wtSettings -PathType Leaf
+    if ($hasWtSettings) {
+        $wtJsonUninstall = Read-TerminalSettingsJson -Path $wtSettings
+    }
+
     Remove-ManagedConfigBlock $pwshProfilePath "pwsh-history-search"
-
-    if (Test-Path $wtSettings) {
-        try {
-            $json = Get-Content -Path $wtSettings -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($json.profiles -and $json.profiles.defaults) {
-                $json.profiles.defaults.PSObject.Properties.Remove("useAcrylic")
-                $json.profiles.defaults.PSObject.Properties.Remove("acrylicOpacity")
-                $json.profiles.defaults.PSObject.Properties.Remove("opacity")
-                $json.profiles.defaults.PSObject.Properties.Remove("startingDirectory")
-            }
-            if ($json.defaultProfile -eq $GUID_PWSH) {
-                $json.PSObject.Properties.Remove("defaultProfile")
-            }
-            [System.IO.File]::WriteAllText($wtSettings, ($json | ConvertTo-Json -Depth 100 -WarningAction Stop -ErrorAction Stop), [System.Text.UTF8Encoding]::new($false))
-            Write-Host "   - 已剥离 Windows Terminal 中的受控默认项与个性化 defaults。" -ForegroundColor Gray
-        } catch { }
+    if (Test-ManagedConfigBlock $pwshProfilePath 'pwsh-history-search' $pwshBlock) {
+        throw "PowerShell Profile 托管块剥离后回读校验失败: $pwshProfilePath"
     }
 
-    Write-Host "`n✔ [清洁卸载完成] 终端底座与受控托管块已安全剥离。`n" -ForegroundColor Green
+    if ($hasWtSettings -and $null -ne $wtJsonUninstall) {
+        if ($wtJsonUninstall.profiles -and $wtJsonUninstall.profiles.defaults) {
+            $defs = $wtJsonUninstall.profiles.defaults
+            foreach ($propName in @("useAcrylic", "acrylicOpacity", "opacity", "startingDirectory", "historySize")) {
+                $defs.PSObject.Properties.Remove($propName)
+            }
+            if ($null -ne $defs.font -and $defs.font.face -ceq "Maple Mono NL NFMono CN") {
+                $defs.PSObject.Properties.Remove("font")
+            }
+        }
+        if ($wtJsonUninstall.defaultProfile -eq $GUID_PWSH) {
+            $wtJsonUninstall.PSObject.Properties.Remove("defaultProfile")
+        }
+        if ($null -ne $wtJsonUninstall.newTabMenu -and @($wtJsonUninstall.newTabMenu).Count -eq 1 -and
+            $wtJsonUninstall.newTabMenu[0].type -eq 'profile' -and $wtJsonUninstall.newTabMenu[0].profile -eq $GUID_PWSH) {
+            $wtJsonUninstall.PSObject.Properties.Remove("newTabMenu")
+        }
+        if ($wtJsonUninstall.copyOnSelect -eq $true) {
+            $wtJsonUninstall.PSObject.Properties.Remove("copyOnSelect")
+        }
+        if ($wtJsonUninstall.confirmCloseAllTabs -eq $false) {
+            $wtJsonUninstall.PSObject.Properties.Remove("confirmCloseAllTabs")
+        }
+        $verifiedAfter = Write-TerminalSettingsJson -Path $wtSettings -Settings $wtJsonUninstall
+        if ($verifiedAfter.defaultProfile -eq $GUID_PWSH) {
+            throw "Windows Terminal 配置剥离后回读校验失败: defaultProfile 仍存在。"
+        }
+        Write-Host "   - 已对称剥离 Windows Terminal 受控默认项并完成写后回读核验。" -ForegroundColor Gray
+    }
+
+    # 共享 Maple Mono 字体默认保留，核验物理文件与注册表项后输出精确手动卸载命令
+    $fontsDir = Join-Path $env:SystemRoot "Fonts"
+    $hklmFonts = Get-ItemProperty -LiteralPath $regHklm -ErrorAction SilentlyContinue
+    $fontCmds = [System.Collections.Generic.List[string]]::new()
+    foreach ($fileName in $MapleFontSpec.Keys) {
+        $regName = $MapleFontSpec[$fileName]
+        if ($null -ne $hklmFonts -and $null -ne $hklmFonts.PSObject.Properties[$regName]) {
+            $fontCmds.Add("Remove-ItemProperty -LiteralPath '$regHklm' -Name '$regName' -Force")
+        }
+        $fontPath = Join-Path $fontsDir $fileName
+        if (Test-Path -LiteralPath $fontPath -PathType Leaf) {
+            $fontCmds.Add("Remove-Item -LiteralPath '$fontPath' -Force")
+        }
+    }
+    if ($fontCmds.Count -gt 0) {
+        Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData ("Windows Terminal 受控配置与 Profile 托管块已剥离；共享等宽字体 Maple Mono NL NFMono CN 默认保留。如需彻底移除该字体，请退出相关应用后在管理员 pwsh 手动执行：`n" + ($fontCmds -join "`n"))
+    }
+
+    Write-Host "`n✓ [清洁卸载完成] 终端底座受控配置与托管块已对称剥离。`n" -ForegroundColor Green
     return
 }
 
@@ -435,7 +515,7 @@ if ($Action -eq "Uninstall") {
 # ==============================================================================
 Write-Host "`n====================================================================" -ForegroundColor Cyan
 Write-Host "  应用生命周期管理与基线巡检: $AppName (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1} | Terminal配置: {2}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查"), $wtSettings) -ForegroundColor DarkGray
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查 | Terminal配置: {1}" -f $Action, $wtSettings) -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 $chkList = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -444,8 +524,8 @@ $diffList = [System.Collections.Generic.List[PSCustomObject]]::new()
 $expectedShellProfiles = Get-TerminalShellProfiles -PwshPath $pwshExe
 
 $wtJson = $null
-$isWtFileReady = Test-Path $wtSettings
-$targetStartDir = if (Test-Path "D:\act") { "D:\act" } else { $env:USERPROFILE }
+$isWtFileReady = Test-Path -LiteralPath $wtSettings -PathType Leaf
+$targetStartDir = if (Test-Path -LiteralPath "D:\act" -PathType Container) { "D:\act" } else { $env:USERPROFILE }
 
 $isDefaultPwsh = $false
 $isDirMatch = $false
@@ -453,23 +533,18 @@ $isAcrylicMatch = $false
 $isFontMatch = $false
 $isLegacyHidden = $false
 $isPwshProfileReady = $false
+$isTopPropsMatch = $false
 
 if ($isWtFileReady) {
     try {
-        $rawContent = [System.IO.File]::ReadAllText($wtSettings, [System.Text.UTF8Encoding]::new($false))
-        if ([string]::IsNullOrWhiteSpace($rawContent)) {
-            throw "Windows Terminal 配置文件 [$wtSettings] 内容为空，拒绝初始化。"
-        }
-        $wtJson = ConvertFrom-Json -InputObject $rawContent -NoEnumerate -Depth 100 -ErrorAction Stop
-        if ($wtJson -isnot [System.Management.Automation.PSCustomObject]) {
-            throw "Windows Terminal 配置文件 [$wtSettings] 根结构必须为对象。"
-        }
+        $wtJson = Read-TerminalSettingsJson -Path $wtSettings
         $isDefaultPwsh = ($wtJson.defaultProfile -eq $GUID_PWSH)
         $defaults = $wtJson.profiles.defaults
         if ($defaults) {
             $isDirMatch = ($defaults.startingDirectory -eq $targetStartDir)
             $isAcrylicMatch = ($defaults.useAcrylic -eq $true -and ($defaults.acrylicOpacity -eq 0.85 -or $defaults.opacity -eq 85))
-            $isFontMatch = ($null -ne $defaults.font -and $defaults.font.face -eq "Maple Mono NL NFMono CN")
+            $isFontMatch = ($null -ne $defaults.font -and $defaults.font.face -eq "Maple Mono NL NFMono CN" -and $defaults.font.size -eq 12)
+            $isTopPropsMatch = ($wtJson.copyOnSelect -eq $true -and $wtJson.confirmCloseAllTabs -eq $false -and $defaults.historySize -eq 20000)
         }
 
         $azureList = @($wtJson.profiles.list | Where-Object { $GUID_AZURE -contains $_.guid -or $_.name -match 'Azure Cloud Shell' })
@@ -488,12 +563,11 @@ if ($isWtFileReady) {
 
 # 4.1 等宽字体基线
 $chkList.Add([PSCustomObject]@{
-    状态     = if ($hasMapleFont) { " ✔" } else { " ▲" }
+    状态     = if ($hasMapleFont) { " ✓" } else { " ◊" }
     模块     = "依赖"
     属性     = "等宽字体装配 (Maple Mono NL NFMono CN)"
     实机     = if ($hasMapleFont) { "已安装并注册至系统字体库" } else { "未安装" }
     基线     = "已安装并注册至系统字体库"
-    状态判定 = if ($hasMapleFont) { "✔ 匹配" } else { "✘ 缺失" }
 })
 if (-not $hasMapleFont) {
     $diffList.Add([PSCustomObject]@{
@@ -509,12 +583,11 @@ if (-not $hasMapleFont) {
 # 4.2 Terminal 默认 Profile 与配置注册
 $isPwshHealthy = ($isDefaultPwsh -and $isPwshProfileReady)
 $chkList.Add([PSCustomObject]@{
-    状态     = if ($isPwshHealthy) { " ✔" } else { " ▲" }
+    状态     = if ($isPwshHealthy) { " ✓" } else { " ◊" }
     模块     = "集成"
     属性     = "默认终端Shell (defaultProfile)"
     实机     = if ($isPwshHealthy) { "PowerShell 7 ($GUID_PWSH)" } else { if ($wtJson) { "$($wtJson.defaultProfile)" } else { "未绑定或文件缺失" } }
     基线     = "PowerShell 7 ($GUID_PWSH)"
-    状态判定 = if ($isPwshHealthy) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isPwshHealthy) {
     $diffList.Add([PSCustomObject]@{
@@ -530,12 +603,11 @@ if (-not $isPwshHealthy) {
 $isMenuMatch = Test-TerminalShellMenu -Menu @($wtJson.newTabMenu) -ExpectedProfiles $expectedShellProfiles
 $menuNames = $expectedShellProfiles.name -join ', '
 $chkList.Add([PSCustomObject]@{
-    状态     = if ($isMenuMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isMenuMatch) { " ✓" } else { " ◊" }
     模块     = "集成"
     属性     = "新建标签页菜单 (newTabMenu)"
     实机     = if ($isMenuMatch) { $menuNames } else { "缺失或入口偏离" }
     基线     = $menuNames
-    状态判定 = if ($isMenuMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isMenuMatch) {
     $diffList.Add([PSCustomObject]@{
@@ -548,12 +620,11 @@ if (-not $isMenuMatch) {
 
 # 4.3 Terminal 渲染字体与视效细项
 $chkList.Add([PSCustomObject]@{
-    状态     = if ($isFontMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isFontMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "终端渲染字体 (defaults.font.face)"
     实机     = if ($wtJson -and $wtJson.profiles.defaults -and $wtJson.profiles.defaults.font -and $wtJson.profiles.defaults.font.face) { "$($wtJson.profiles.defaults.font.face)" } else { "<未配置>" }
     基线     = "Maple Mono NL NFMono CN"
-    状态判定 = if ($isFontMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isFontMatch) {
     $diffList.Add([PSCustomObject]@{
@@ -568,12 +639,11 @@ if (-not $isFontMatch) {
 
 # 4.3 Terminal 起始目录与视效细项
 $chkList.Add([PSCustomObject]@{
-    状态     = if ($isDirMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isDirMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "默认起始目录 (defaults.startingDirectory)"
     实机     = if ($wtJson -and $wtJson.profiles.defaults -and $wtJson.profiles.defaults.startingDirectory) { "$($wtJson.profiles.defaults.startingDirectory)" } else { "<未配置>" }
     基线     = "$targetStartDir"
-    状态判定 = if ($isDirMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isDirMatch) {
     $diffList.Add([PSCustomObject]@{
@@ -587,12 +657,11 @@ if (-not $isDirMatch) {
 }
 
 $chkList.Add([PSCustomObject]@{
-    状态     = if ($isAcrylicMatch) { " ✔" } else { " ▲" }
+    状态     = if ($isAcrylicMatch) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "亚克力磨砂效果 (useAcrylic / 0.85)"
     实机     = if ($isAcrylicMatch) { "Acrylic=True (0.85)" } else { "未配置/已关闭" }
     基线     = "Acrylic=True (0.85)"
-    状态判定 = if ($isAcrylicMatch) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isAcrylicMatch) {
     $diffList.Add([PSCustomObject]@{
@@ -607,12 +676,11 @@ if (-not $isAcrylicMatch) {
 
 # 4.4 旧版与云端干扰项净化
 $chkList.Add([PSCustomObject]@{
-    状态     = if ($isLegacyHidden) { " ✔" } else { " ▲" }
+    状态     = if ($isLegacyHidden) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "旧版与云端干扰项隐藏 (Azure/CMD/PS5.1)"
     实机     = if ($isLegacyHidden) { "全部 hidden=true" } else { "存在未隐藏项" }
     基线     = "全部 hidden=true"
-    状态判定 = if ($isLegacyHidden) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $isLegacyHidden) {
     $diffList.Add([PSCustomObject]@{
@@ -625,15 +693,32 @@ if (-not $isLegacyHidden) {
     })
 }
 
+$chkList.Add([PSCustomObject]@{
+    状态     = if ($isTopPropsMatch) { " ✓" } else { " ◊" }
+    模块     = "配置"
+    属性     = "终端交互与缓冲偏好 (copyOnSelect / confirmCloseAllTabs / historySize)"
+    实机     = if ($isTopPropsMatch) { "copyOnSelect=True, confirmCloseAllTabs=False, historySize=20000" } else { "存在未对齐项" }
+    基线     = "copyOnSelect=True, confirmCloseAllTabs=False, historySize=20000"
+})
+if (-not $isTopPropsMatch) {
+    $diffList.Add([PSCustomObject]@{
+        分层模块 = "配置"
+        受控属性 = "终端交互与缓冲偏好 (copyOnSelect / confirmCloseAllTabs / historySize)"
+        实机状态 = "存在未对齐项"
+        期望基线 = "copyOnSelect=True, confirmCloseAllTabs=False, historySize=20000"
+        Purpose  = "启用划词自动复制、关闭多标签关闭弹窗并将历史缓冲扩展至 20000 行"
+        Impact   = "对齐 Terminal 顶层与默认滚动缓冲行为，不改动用户自定义配色或快捷键"
+    })
+}
+
 # 4.5 PowerShell 7 前缀历史检索托管块
 $pwshHasBlock = Test-ManagedConfigBlock $pwshProfilePath 'pwsh-history-search' $pwshBlock
 $chkList.Add([PSCustomObject]@{
-    状态     = if ($pwshHasBlock) { " ✔" } else { " ▲" }
+    状态     = if ($pwshHasBlock) { " ✓" } else { " ◊" }
     模块     = "配置"
     属性     = "PowerShell 7 PSReadLine 历史回溯"
     实机     = if ($pwshHasBlock) { "托管块匹配 ($pwshProfilePath)" } else { "托管块缺失或偏离" }
     基线     = "托管块匹配 ($pwshProfilePath)"
-    状态判定 = if ($pwshHasBlock) { "✔ 匹配" } else { "✘ 偏离" }
 })
 if (-not $pwshHasBlock) {
     $diffList.Add([PSCustomObject]@{
@@ -646,127 +731,137 @@ if (-not $pwshHasBlock) {
     })
 }
 
-if (-not $Yes) {
-    Write-Host "`n▶ [巡检看板] Windows Terminal 与 PowerShell 7 基线审计清单:" -ForegroundColor Cyan
-    $chkList | Select-Object 状态, 模块, 属性, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
-}
+Write-Host "`n↦ [巡检看板] Windows Terminal 与 PowerShell 7 基线审计清单:" -ForegroundColor Cyan
+$chkList | Select-Object 状态, 模块, 属性, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
 
 if ($Action -eq "Check") {
     if ($diffList.Count -eq 0) {
-        Write-Host "✔ [状态合规] Windows Terminal 与 Shell 配置均与工程基线完全一致，无需调整。`n" -ForegroundColor Green
+        Write-Host "✓ [状态合规] Windows Terminal 与 Shell 配置均与工程基线完全一致，无需调整。`n" -ForegroundColor Green
     } else {
-        Write-Host ("▲ 共发现 {0} 项基线偏离。执行默认模式 (-Action Sync) 即可自动对齐。`n" -f $diffList.Count) -ForegroundColor Yellow
+        Write-Host ("◊ 共发现 {0} 项基线偏离。执行默认模式 (-Action Sync) 即可自动对齐。`n" -f $diffList.Count) -ForegroundColor Yellow
     }
     return
 }
 
-if ($diffList.Count -eq 0 -and -not $Force) {
-    Write-Host "✔ [状态合规] 所有受控属性与策略均已符合工程基线，无需执行写入变更。`n" -ForegroundColor Green
+if ($diffList.Count -eq 0 -and $isTopPropsMatch -and -not $Force) {
+    Write-Host "✓ [状态合规] 所有受控属性与策略均已符合工程基线，无需执行写入变更。`n" -ForegroundColor Green
     return
 }
 
 if ($diffList.Count -gt 0) {
-    Write-Host "`n▶ [差异清单] 检测到以下受控属性偏离工程基线:" -ForegroundColor Cyan
+    Write-Host "`n↦ [差异清单] 检测到以下受控属性偏离工程基线:" -ForegroundColor Cyan
     $diffList | Format-Table -AutoSize | Out-String | Write-Host
 }
 
 # ==============================================================================
-# 5. 阶段 2: 审查门禁 (Gate - Shift-Left: 目的与影响结构化直出)
+# 5. 阶段 2: 审查门禁与并发安全 (Gate - Shift-Left: 目的与影响结构化直出)
 # ==============================================================================
-if (-not $Yes) {
-    Write-Host "`n▶ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
-    Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
-    $idx = 1
-    foreach ($p in $diffList) {
-        Write-Host ("`n   [{0}] {1}" -f $idx, $p.受控属性) -ForegroundColor Yellow
-        Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.实机状态, $p.期望基线) -ForegroundColor DarkGray
-        Write-Host ("       - [目的] {0}" -f $p.Purpose) -ForegroundColor White
-        Write-Host ("       - [影响] {0}" -f $p.Impact) -ForegroundColor Gray
-        $idx++
-    }
+Assert-AppStopped
 
-    $gateChoice = (Read-Host "`n确认应用上述工程基线配置? [Y] 确认执行 / [Q] 退出 (默认 Y)").Trim()
-    if ($gateChoice -notin @('', 'Y', 'y', 'YES', 'yes', 'Q', 'q', 'QUIT', 'quit', 'N', 'n', 'NO', 'no')) {
-        throw '无效授权输入；未执行本模块写入。'
-    }
-    if ($gateChoice -match '^(q|quit|n|no)$') {
-        Write-Host "[-] 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
-        return
-    }
+Write-Host "`n↦ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
+Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
+$idx = 1
+foreach ($p in $diffList) {
+    Write-Host ("`n   [{0}] {1}" -f $idx, $p.受控属性) -ForegroundColor Yellow
+    Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.实机状态, $p.期望基线) -ForegroundColor DarkGray
+    Write-Host ("       - [目的] {0}" -f $p.Purpose) -ForegroundColor White
+    Write-Host ("       - [影响] {0}" -f $p.Impact) -ForegroundColor Gray
+    $idx++
+}
+
+$gateChoice = (Read-Host "`n确认应用上述工程基线配置? [Y] 确认执行 / [Q] 退出 (默认 Y)").Trim()
+if ($gateChoice -notin @('', 'Y', 'y', 'YES', 'yes', 'Q', 'q', 'QUIT', 'quit', 'N', 'n', 'NO', 'no')) {
+    throw '无效授权输入；未执行本模块写入。'
+}
+if ($gateChoice -match '^(q|quit|n|no)$') {
+    Write-Host "∅ 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
+    return
 }
 
 # ==============================================================================
-# 6. 阶段 3: 单向原子落盘 (Apply)
+# 6. 阶段 3: 按片幂等单向原子落盘 (Apply)
 # ==============================================================================
+Assert-AppStopped
 
-# 6.1 装配等宽字体
-if (-not $hasMapleFont -or $Force) {
+$needFontSync = (-not $hasMapleFont) -or $Force
+$needWtSettingsSync = $Force -or (-not ($isWtFileReady -and $isPwshHealthy -and $isMenuMatch -and $isFontMatch -and $isDirMatch -and $isAcrylicMatch -and $isLegacyHidden -and $isTopPropsMatch))
+$needPwshProfileSync = (-not $pwshHasBlock) -or $Force
+
+# 6.1 装配等宽字体 (四字重严格终态核验，绝不盲置 $hasMapleFont)
+if ($needFontSync) {
     Install-MapleFontKit
-    $hasMapleFont = $true
-}
-
-# 6.2 注入并调优 Windows Terminal settings.json
-Write-Host "`n▶ 正在单向对齐 Windows Terminal 工程基线策略..." -ForegroundColor Cyan
-if (Test-Path $wtSettings) {
-    # 在分支内赋值，避免 if 的输出管道再次展开根数组。
-    $jsonObj = ConvertFrom-Json -InputObject (Get-Content -Path $wtSettings -Raw -Encoding UTF8 -ErrorAction Stop) -NoEnumerate -Depth 100 -ErrorAction Stop
-} else {
-    $jsonObj = [PSCustomObject]@{ '$schema' = 'https://aka.ms/terminal-profiles-schema' }
-}
-Sync-TerminalShellProfiles -Settings $jsonObj -ExpectedProfiles $expectedShellProfiles
-
-# 顶层全局设置
-Set-OrAddProperty $jsonObj "copyOnSelect" $true
-Set-OrAddProperty $jsonObj "confirmCloseAllTabs" $false
-
-# defaults 全局外观设置
-if (-not $jsonObj.profiles.defaults) {
-    $jsonObj.profiles | Add-Member -MemberType NoteProperty -Name "defaults" -Value ([PSCustomObject]@{}) -Force
-}
-$def = $jsonObj.profiles.defaults
-Set-OrAddProperty $def "startingDirectory" $targetStartDir
-Set-OrAddProperty $def "useAcrylic" $true
-Set-OrAddProperty $def "acrylicOpacity" 0.85
-Set-OrAddProperty $def "opacity" 85
-Set-OrAddProperty $def "historySize" 20000
-
-if ($hasMapleFont) {
-    if (-not $def.font) {
-        $def | Add-Member -MemberType NoteProperty -Name "font" -Value ([PSCustomObject]@{}) -Force
-    }
-    Set-OrAddProperty $def.font "face" "Maple Mono NL NFMono CN"
-    Set-OrAddProperty $def.font "size" 12
-}
-
-# 隐藏旧版与云端干扰项；Shell 创建不依赖既有列表非空。
-foreach ($p in $jsonObj.profiles.list) {
-    if ($GUID_AZURE -contains $p.guid -or $p.name -match 'Azure Cloud Shell') {
-        Set-OrAddProperty $p "hidden" $true
-    }
-    if ($GUID_LEGACY -contains $p.guid -or $p.name -match 'Windows PowerShell 5|Command Prompt|命令提示符') {
-        Set-OrAddProperty $p "hidden" $true
+    $hasMapleFont = (& $testFontInstalled)
+    if (-not $hasMapleFont) {
+        throw "Maple Mono NL NFMono CN 字体安装后终态验证未通过，已阻断后续配置写入。"
     }
 }
 
-$finalJsonStr = $jsonObj | ConvertTo-Json -Depth 100 -WarningAction Stop -ErrorAction Stop
-$parent = Split-Path -Path $wtSettings -Parent
-if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-[System.IO.File]::WriteAllText($wtSettings, $finalJsonStr, [System.Text.UTF8Encoding]::new($false))
-Write-Host "✔ Windows Terminal 策略已写入: $wtSettings" -ForegroundColor Green
+# 6.2 仅在 settings.json 存在偏离或 -Force 时对齐并原子写回读校验
+if ($needWtSettingsSync) {
+    Assert-AppStopped
+    Write-Host "`n↦ 正在单向对齐 Windows Terminal 工程基线策略..." -ForegroundColor Cyan
+    if (Test-Path -LiteralPath $wtSettings -PathType Leaf) {
+        $jsonObj = Read-TerminalSettingsJson -Path $wtSettings
+    } else {
+        $jsonObj = [PSCustomObject]@{ '$schema' = 'https://aka.ms/terminal-profiles-schema' }
+    }
+    Sync-TerminalShellProfiles -Settings $jsonObj -ExpectedProfiles $expectedShellProfiles
 
-# 6.3 注入 PowerShell 7 历史按键与行内预测托管块
-Write-Host "▶ 正在注入 PowerShell 7 前缀历史智能检索与行内预测基线..." -ForegroundColor Cyan
-Update-ManagedConfigFile -FilePath $pwshProfilePath -BlockTag 'pwsh-history-search' -BlockContent $pwshBlock
-if (-not (Test-ManagedConfigBlock $pwshProfilePath 'pwsh-history-search' $pwshBlock)) {
-    throw "PowerShell Profile 托管块写后回读不匹配: $pwshProfilePath"
+    # 顶层全局设置
+    Set-OrAddProperty $jsonObj "copyOnSelect" $true
+    Set-OrAddProperty $jsonObj "confirmCloseAllTabs" $false
+
+    # defaults 全局外观设置
+    if (-not $jsonObj.profiles.defaults) {
+        $jsonObj.profiles | Add-Member -MemberType NoteProperty -Name "defaults" -Value ([PSCustomObject]@{}) -Force
+    }
+    $def = $jsonObj.profiles.defaults
+    Set-OrAddProperty $def "startingDirectory" $targetStartDir
+    Set-OrAddProperty $def "useAcrylic" $true
+    Set-OrAddProperty $def "acrylicOpacity" 0.85
+    Set-OrAddProperty $def "opacity" 85
+    Set-OrAddProperty $def "historySize" 20000
+
+    if ($hasMapleFont) {
+        if (-not $def.font) {
+            $def | Add-Member -MemberType NoteProperty -Name "font" -Value ([PSCustomObject]@{}) -Force
+        }
+        Set-OrAddProperty $def.font "face" "Maple Mono NL NFMono CN"
+        Set-OrAddProperty $def.font "size" 12
+    }
+
+    # 隐藏旧版与云端干扰项；Shell 创建不依赖既有列表非空。
+    foreach ($p in $jsonObj.profiles.list) {
+        if ($GUID_AZURE -contains $p.guid -or $p.name -match 'Azure Cloud Shell') {
+            Set-OrAddProperty $p "hidden" $true
+        }
+        if ($GUID_LEGACY -contains $p.guid -or $p.name -match 'Windows PowerShell 5|Command Prompt|命令提示符') {
+            Set-OrAddProperty $p "hidden" $true
+        }
+    }
+
+    $verifiedWt = Write-TerminalSettingsJson -Path $wtSettings -Settings $jsonObj
+    if ($verifiedWt.defaultProfile -ne $GUID_PWSH -or $verifiedWt.profiles.defaults.startingDirectory -ne $targetStartDir) {
+        throw "Windows Terminal 配置写后回读校验失败: $wtSettings"
+    }
+    Write-Host "✓ Windows Terminal 策略已原子写入并回读核验: $wtSettings" -ForegroundColor Green
 }
-Write-Host "✔ PowerShell 7 历史检索体验基线对齐完毕。" -ForegroundColor Green
+
+# 6.3 仅在 $PROFILE 托管块存在偏离或 -Force 时写入并回读校验
+if ($needPwshProfileSync) {
+    Write-Host "↦ 正在注入 PowerShell 7 前缀历史智能检索与行内预测基线..." -ForegroundColor Cyan
+    Update-ManagedConfigFile -FilePath $pwshProfilePath -BlockTag 'pwsh-history-search' -BlockContent $pwshBlock
+    if (-not (Test-ManagedConfigBlock $pwshProfilePath 'pwsh-history-search' $pwshBlock)) {
+        throw "PowerShell Profile 托管块写后回读不匹配: $pwshProfilePath"
+    }
+    Write-Host "✓ PowerShell 7 历史检索体验基线对齐完毕。" -ForegroundColor Green
+}
 
 # ==============================================================================
 # 7. 阶段 4: 尾部简报与动态真待办 (Report)
 # ==============================================================================
 Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host "  ✔ [$AppName] 基线配置已全部闭环自愈！" -ForegroundColor Green
+Write-Host "  ✓ [$AppName] 基线配置已全部闭环自愈！" -ForegroundColor Green
 Write-Host "====================================================================" -ForegroundColor Green
 Write-Host "   - 默认终端: PowerShell 7 ($GUID_PWSH)" -ForegroundColor Gray
 Write-Host "   - 启动目录: $targetStartDir (Acrylic 0.85 磨砂开启)" -ForegroundColor Gray

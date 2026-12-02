@@ -13,7 +13,7 @@
 
 ### 2. 跨平台全局配置
 
-交互配置 `user.name`、`user.email`（支持按 GitHub 用户名自动推导匿名邮箱）、锁定 LF 与 UTF-8 并开启自动追踪推送：
+交互配置 `user.name`、`user.email`（全局邮箱尚未配置时支持按 GitHub 用户名自动推导匿名邮箱）、锁定 LF 与 UTF-8 并开启自动追踪推送：
 
 - **Linux `[bash]`**：
   ```bash
@@ -28,7 +28,7 @@
 
 ### 1. 仓库初始化与 Deploy Key 绑定 `[Linux]`
 
-交互生成或复用 `~/.ssh/<REPO>` Deploy Key，设置仓库 `core.sshCommand` 并完成克隆或拉取同步：
+交互生成、导入或复用 `~/.ssh/<REPO>` Deploy Key，设置仓库 `core.sshCommand` 并完成克隆或拉取同步（新生成密钥后若在确认步骤取消，密钥将保留在 `~/.ssh/<REPO>` 供下次复用，不修改目标仓库）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Lokyael/vpsbase/main/tools/git/git-deploy.sh | bash
@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/Lokyael/vpsbase/main/tools/git/git-
 
 在 **Settings** → **Rules** → **Rulesets** 对 `main` 开启：**Block force pushes**、**Block deletions**、**Require a pull request before merging**。
 
-### 3. 日常推送与重置历史
+### 3. 日常分支开发推送
 
 ```bash
 # 分支开发并推送 PR
@@ -47,6 +47,10 @@ git add .
 git commit -m "[HERE_MSG]"
 git push
 ```
+
+### 4. 重置历史（破坏性操作，需单独授权）
+
+> 该操作会以 `git push -f` 覆盖远端历史，与上节 `Block force pushes` 保护规则冲突；仅在明确获准重置个人仓库且临时放行强推时使用。
 
 ```bash
 # 孤儿分支抹平历史为单根提交

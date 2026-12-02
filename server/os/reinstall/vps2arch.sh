@@ -97,7 +97,7 @@ Options (Arch Linux):
   --force-cn                     强制使用国内镜像源
   -h, --help                     显示本帮助并退出
 EOF
-    exit 1
+    exit "${1:-1}"
 }
 
 info() {
@@ -201,22 +201,8 @@ mask2cidr() {
 }
 
 is_in_china() {
-    [ "$force_cn" = 1 ] && return 0
-
-    if [ -z "$_loc" ]; then
-        # www.cloudflare.com/dash.cloudflare.com 国内访问的是美国服务器，而且部分地区被墙
-        # 以下这些都是用 cf cdn 且开通了国内 cdn 节点
-        # www.visa.com.cn
-        # www.garmin.com.cn
-        # www.prologis.cn
-        # www.autodesk.com.cn
-        # www.keysight.com.cn
-        if ! _loc=$(curl -L http://www.qualcomm.cn/cdn-cgi/trace | grep '^loc=' | cut -d= -f2 | grep .); then
-            error_and_exit "Can not get location."
-        fi
-        echo "Location: $_loc" >&2
-    fi
-    [ "$_loc" = CN ]
+    # 本构建移除明文第三方 GeoIP 探测；默认使用官方 HTTPS 全球镜像，仅显式传 --force-cn 时切换 CN 镜像。
+    [ "$force_cn" = 1 ]
 }
 
 is_in_windows() {
@@ -1494,11 +1480,11 @@ setos() {
     setos_alpine() {
         is_virt && flavour=virt || flavour=lts
 
-        # 不要用https 因为甲骨文云arm initramfs阶段不会从硬件同步时钟，导致访问https出错
+        # 本构建仅支持 x86-64，救援内核与 initrd 强制使用 HTTPS
         if is_in_china; then
-            mirror=http://mirror.nju.edu.cn/alpine/v$releasever
+            mirror=https://mirror.nju.edu.cn/alpine/v$releasever
         else
-            mirror=http://dl-cdn.alpinelinux.org/alpine/v$releasever
+            mirror=https://dl-cdn.alpinelinux.org/alpine/v$releasever
         fi
         set_osvar vmlinuz "$mirror/releases/$basearch/netboot/vmlinuz-$flavour"
         set_osvar initrd "$mirror/releases/$basearch/netboot/initramfs-$flavour"
@@ -2745,7 +2731,7 @@ download_and_extract_apk() {
     local extract_dir=$3
 
     install_pkg tar xz
-    is_in_china && mirror=http://mirror.nju.edu.cn/alpine || mirror=https://dl-cdn.alpinelinux.org/alpine
+    is_in_china && mirror=https://mirror.nju.edu.cn/alpine || mirror=https://dl-cdn.alpinelinux.org/alpine
     package_apk=$(curl -L $mirror/v$alpine_ver/main/$basearch/ | grep -oP "$package-[^-]*-[^-]*\.apk" | sort -u)
     if ! [ "$(wc -l <<<"$package_apk")" -eq 1 ]; then
         error_and_exit "find no/multi apks."
@@ -9767,6 +9753,7 @@ read_arch_password_hash() {
 
 require_arch_rescue_credentials() {
     [ -s /configs/ssh_keys ] && [ ! -e /configs/password-plaintext ] && [ ! -L /configs/password-plaintext ] &&
+        grep -Eq '^ssh-ed25519 [A-Za-z0-9+/]+=*([[:space:]].*)?$' /configs/ssh_keys &&
         read_arch_password_hash >/dev/null || error_and_exit 'Missing or invalid confirmed Arch login key or sudo password.'
 }
 
@@ -11323,12 +11310,16 @@ arch_ifupdown_static() {
 }
 
 arch_networkd_static() {
-    local dir=$1 nic=$2 mac=$3 addr=$4 gateway=$5 f
+    local dir=$1 nic=$2 mac=$3 addr=$4 gateway=$5 f d
     local -a files=()
     [[ -n "$nic" && -n "$mac" && -d "$dir" && -r "$dir" && -x "$dir" ]] || return 1
+    for d in "$dir"/*.network.d; do
+        [[ -e "$d" || -L "$d" ]] && return 1
+    done
     for f in "$dir"/*.network; do
         [[ -e "$f" || -L "$f" ]] || continue
         [[ -f "$f" && -r "$f" ]] || return 1
+        [[ -e "$f.d" || -L "$f.d" ]] && return 1
         files+=("$f")
     done
     (( ${#files[@]} > 0 )) || return 1
@@ -11381,10 +11372,10 @@ arch_networkd_static() {
         section == "Match" {
             if (key == "Name") {
                 if (val == nic) file_matched = 1
-                else if (val ~ /[*?!|[:space:]]/) file_bad = 1
+                else file_bad = 1
             } else if (key == "MACAddress" || key == "PermanentMACAddress") {
                 if (tolower(val) == mac) file_matched = 1
-                else if (val ~ /[*?!|[:space:]]/) file_bad = 1
+                else file_bad = 1
             } else if (val ~ /^!/) {
                 file_bad = 1
             }
@@ -11662,8 +11653,8 @@ confirm_arch_target() {
         chosen=$xda
     else
         install_pkg findmnt
-        if ! chosen=$(resolve_mount_unique_disk /); then
-            rc=$?
+        chosen=$(resolve_mount_unique_disk /) || rc=$?
+        if (( rc != 0 )); then
             case "$rc" in
                 10) error_and_exit '无法确认根文件系统设备。' ;;
                 11) error_and_exit '无法唯一确认根文件系统，请明确指定 --target-disk。' ;;
@@ -11704,15 +11695,15 @@ if [ $# -eq 0 ]; then
         IFS= read -s -rp "再次输入确认密码: " p2 < /dev/tty || error_and_exit '无法读取确认密码。'
         printf '\n'
         if [[ -z "$p1" || "$p1" != "$p2" ]]; then
-            printf '✘ 两次密码输入不匹配或为空，请重新输入\n' >&2
+            printf '✗ 两次密码输入不匹配或为空，请重新输入\n' >&2
             continue
         fi
         if [[ "$p1" == *$'\n'* || "$p1" == *$'\r'* ]]; then
-            printf '✘ sudo 密码不能包含换行或回车，请重新输入\n' >&2
+            printf '✗ sudo 密码不能包含换行或回车，请重新输入\n' >&2
             continue
         fi
         if ! (LC_ALL=C; (( ${#p1} <= 256 ))); then
-            printf '✘ sudo 密码不能超过 256 字节，请重新输入\n' >&2
+            printf '✗ sudo 密码不能超过 256 字节，请重新输入\n' >&2
             continue
         fi
         TARGET_PASSWORD="$p1"
@@ -11729,7 +11720,7 @@ if [ $# -eq 0 ]; then
         done < "$AUTH_KEY_FILE"
     fi
     if [[ -n "$DEFAULT_KEY" ]]; then
-        printf '\n→ 检测到宿主有效 Ed25519 公钥：\n%s\n' "$DEFAULT_KEY"
+        printf '\n∘ 检测到宿主有效 Ed25519 公钥：\n%s\n' "$DEFAULT_KEY"
     fi
 
     TARGET_SSH_KEY=""
@@ -11742,7 +11733,7 @@ if [ $# -eq 0 ]; then
         fi
         TARGET_SSH_KEY=$(printf '%s' "$TARGET_SSH_KEY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
         valid_ed25519_key "$TARGET_SSH_KEY" && break
-        printf '✘ 公钥无效（必须为 ssh-ed25519 格式），请重新输入\n' >&2
+        printf '✗ 公钥无效（必须为 ssh-ed25519 格式），请重新输入\n' >&2
     done
 
     # 4. SSH 端口
@@ -11771,7 +11762,7 @@ OPTS2_ARR=()
 while true; do
     case "$1" in
     -h | --help)
-        usage_and_exit
+        usage_and_exit 0
         ;;
     -x | --debug)
         error_and_exit '重装入口不支持 --debug 或 -x 跟踪。'
@@ -12150,6 +12141,13 @@ fi
 # 一切就绪，正式下载内核和添加引导项
 # 先删除之前的启动项，再设置 trap
 # 暂时不用 trap，因为 bat 下无效
+if [ "$distro" = arch ]; then
+    info download vmlnuz and initrd
+    curl -Lo "$tmp/reinstall-vmlinuz" "$nextos_vmlinuz"
+    install -m 0600 -- /dev/null "$tmp/reinstall-initrd"
+    curl -Lo "$tmp/reinstall-initrd" "$nextos_initrd"
+    [ -s "$tmp/reinstall-vmlinuz" ] && [ -s "$tmp/reinstall-initrd" ] || error_and_exit '救援内核或 initrd 下载为空。'
+fi
 remove_exist_reinstall
 # trap 'reset_and_exit true' SIGINT
 
@@ -12168,9 +12166,13 @@ if is_netboot_xyz; then
 else
     # 下载 nextos 内核
     info download vmlnuz and initrd
-    curl -Lo /reinstall-vmlinuz $nextos_vmlinuz
-    if [ "$distro" = arch ]; then install -m 0600 -- /dev/null /reinstall-initrd; fi
-    curl -Lo /reinstall-initrd $nextos_initrd
+    if [ "$distro" = arch ]; then
+        mv -f -- "$tmp/reinstall-vmlinuz" /reinstall-vmlinuz
+        mv -f -- "$tmp/reinstall-initrd" /reinstall-initrd
+    else
+        curl -Lo /reinstall-vmlinuz $nextos_vmlinuz
+        curl -Lo /reinstall-initrd $nextos_initrd
+    fi
     if is_use_firmware; then
         curl -Lo /reinstall-firmware $nextos_firmware
     fi

@@ -6,11 +6,13 @@
 
 set -Eeuo pipefail
 
+fail() { printf '✗ %s\n' "$*" >&2; exit 1; }
+
 validate_arch_host() {
     local machine release=/etc/os-release
     machine=$(uname -m) || return 1
     [[ "$machine" == x86_64 ]] || {
-        printf '✘ 仅支持 Arch Linux x86-64，检测到架构：%s\n' "$machine" >&2
+        printf '✗ 仅支持 Arch Linux x86-64，检测到架构：%s\n' "$machine" >&2
         return 1
     }
     if [[ ! -e "$release" && ! -L "$release" ]]; then release=/usr/lib/os-release; fi
@@ -18,33 +20,10 @@ validate_arch_host() {
         /^ID=/ { count++; if ($0 ~ /^ID=(arch|"arch"|\047arch\047)$/) good++ }
         END { exit (count != 1 || good != 1) }
     ' "$release"; then
-        printf '✘ 无法确认当前系统是 Arch Linux：%s\n' "$release" >&2
+        printf '✗ 无法确认当前系统是 Arch Linux：%s\n' "$release" >&2
         return 1
     fi
 }
-
-validate_user_environment() {
-    local user_name
-    user_name=$(id -un) || return 1
-    [[ "$user_name" != "root" ]] || {
-        printf '✘ 请以具备 sudo 权限的普通用户执行，禁止直接以 root 执行\n' >&2
-        return 1
-    }
-    id -nG "$user_name" | tr ' ' '\n' | grep -Fxq wheel || {
-        printf '✘ 当前用户不在 wheel 组\n' >&2
-        return 1
-    }
-    sudo -v || {
-        printf '✘ sudo 提权验证失败\n' >&2
-        return 1
-    }
-}
-
-run_firewall_init() {
-    sudo /usr/bin/bash --noprofile --norc -s <<'ROOT'
-set -Eeuo pipefail
-export PATH=/usr/bin LC_ALL=C
-shopt -s nullglob dotglob
 
 config=/etc/nftables.conf
 fragments=/etc/nftables.d
@@ -52,7 +31,6 @@ unit=/usr/lib/systemd/system/nftables.service
 enabled_link=/etc/systemd/system/multi-user.target.wants/nftables.service
 modules=/usr/lib/modules
 
-fail() { printf '✘ %s\n' "$*" >&2; exit 1; }
 absent() { [[ ! -e "$1" && ! -L "$1" ]]; }
 running_kernel_modules_available() {
     local kver
@@ -322,77 +300,81 @@ firewall_state() {
     printf 'ready\n'
 }
 
-ssh_before=$(ssh_snapshot) || fail '无法确认 sshd.service 的实际 IPv4 监听与 sshd -T 一致。'
-port=${ssh_before%% *}
-[[ "$port" != 443 ]] || fail 'IPv4 SSH 正在使用预留给业务入口的 443/tcp，请先核对管理端口。'
-ssh_scope=$(ssh_rule_scope "${ssh_before#*$'\n'}") || fail '无法确定需放行的 IPv4 SSH 目的地址。'
-before=$(firewall_state "$port" "$ssh_scope")
-if [[ "$before" != ready ]]; then
+run_firewall_init() {
+    export PATH=/usr/bin LC_ALL=C
+    shopt -s nullglob dotglob
+
+    # 1. 前置只读检查与带外控制台确认（任何系统变更前完成）
+    ssh_before=$(ssh_snapshot) || fail '无法确认 sshd.service 的实际 IPv4 监听与 sshd -T 一致。'
+    port=${ssh_before%% *}
+    [[ "$port" != 443 ]] || fail 'IPv4 SSH 正在使用预留给业务入口的 443/tcp，请先核对管理端口。'
+    ssh_scope=$(ssh_rule_scope "${ssh_before#*$'\n'}") || fail '无法确定需放行的 IPv4 SSH 目的地址。'
+    before=$(firewall_state "$port" "$ssh_scope")
+    if [[ "$before" == ready ]]; then
+        printf '✓ nftables 底座已合规；未执行系统包更新与规则重载，人工封禁保留。\n'
+        return 0
+    fi
     running_kernel_modules_available || fail "当前运行内核 ($(uname -r)) 的模块目录缺失（通常因内核已升级），请先执行 sudo reboot 重启后再初始化防火墙。"
     printf '将首次加载 nftables 底座：仅保留核验过的 IPv4 SSH 管理入口 %s/tcp，不开放业务 443。\n' "$port"
     if ! read -rp '已确认带外控制台可用并继续？[y/N]: ' answer < /dev/tty || [[ ! "$answer" =~ ^[Yy]$ ]]; then
         fail '已取消防火墙初始化。'
     fi
-fi
 
-pacman-key --init
-pacman-key --populate archlinux
-pacman -Sy --needed --noconfirm archlinux-keyring
-pacman -Syu --needed --noconfirm nftables
+    # 2. 软件包更新、双预检与原子加载
+    pacman-key --init
+    pacman-key --populate archlinux
+    pacman -Sy --needed --noconfirm archlinux-keyring
+    pacman -Syu --needed --noconfirm nftables
 
-ssh_after=$(ssh_snapshot) || fail '包更新后无法确认实际 IPv4 SSH 监听，请检查 sshd.service。'
-[[ "${ssh_before#*$'\n'}" == "${ssh_after#*$'\n'}" ]] || fail '包更新后 IPv4 SSH 地址或端口发生变化。'
-if [[ "$before" != ready ]] && ! running_kernel_modules_available; then
-    fail "包更新升级了内核（当前运行内核 $(uname -r) 的模块目录已移除），请先执行 sudo reboot 重启后再执行 nftables-init.sh。"
-fi
-after=$(firewall_state "$port" "$ssh_scope")
-if [[ "$before" == ready && "$after" == ready ]]; then
-    printf '✔ nftables 底座已合规；未重载，人工封禁保留。\n'
-    exit 0
-fi
-[[ "$before" != ready && "$after" == fresh ]] || fail '包更新后的防火墙状态已变化，请核对磁盘和内核。'
+    ssh_after=$(ssh_snapshot) || fail '包更新后无法确认实际 IPv4 SSH 监听，请检查 sshd.service。'
+    [[ "${ssh_before#*$'\n'}" == "${ssh_after#*$'\n'}" ]] || fail '包更新后 IPv4 SSH 地址或端口发生变化。'
+    if ! running_kernel_modules_available; then
+        fail "包更新升级了内核（当前运行内核 $(uname -r) 的模块目录已移除），请先执行 sudo reboot 重启后再执行 nftables-init.sh。"
+    fi
+    after=$(firewall_state "$port" "$ssh_scope")
+    [[ "$after" == fresh ]] || fail '包更新后的防火墙状态已变化，请核对磁盘和内核。'
 
-umask 077
-work=$(mktemp -d -- "${config%/*}/.nftables.XXXXXX")
-candidate=$work/base.nft
-persist=$work/nftables.conf
-trap 'rm -f -- "$candidate" "$persist"; rmdir -- "$work"' EXIT
-# 首装在内核事务内排他创建；既有同名表不能被首装替换。
-render_firewall_base "$port" "$ssh_scope" 'create ' > "$candidate"
-render_firewall_config "$port" "$ssh_scope" > "$persist"
-chmod 0644 -- "$persist"
-nft -c -f "$candidate" || fail 'nftables 候选预检失败，主配置未更改。'
-[[ $(ssh_snapshot) == "$ssh_after" && $(firewall_state "$port" "$ssh_scope") == fresh ]] \
-    || fail '预检后 SSH 监听或防火墙状态已变化，请重新核对。'
-if absent "$fragments"; then
-    install -d -m 0755 -- "$fragments" || fail "无法创建空的业务片段目录：$fragments"
-fi
-check_fragment_slot
-nft -f "$candidate" || fail 'nftables 候选加载失败，主配置未更改。'
-mv -fT --no-copy -- "$persist" "$config" \
-    || fail "规则已加载，但主配置发布失败：$config。请分别核对运行态与磁盘。"
-systemctl enable nftables.service \
-    || fail '规则已加载且主配置已发布，开机启用失败。请检查 nftables.service。'
-[[ $(firewall_state "$port" "$ssh_scope") == ready ]] \
-    || fail '规则已加载且主配置已发布，但终态回读不符。请保持当前 SSH 并检查规则和开机启用。'
-printf '✔ nftables 底座已就绪，SSH 端口 %s；请保留当前会话并从新终端验证 IPv4 SSH。\n' "$port"
-ROOT
+    umask 077
+    work=$(mktemp -d -- "${config%/*}/.nftables.XXXXXX")
+    candidate=$work/base.nft
+    persist=$work/nftables.conf
+    trap 'rm -f -- "$candidate" "$persist"; rmdir -- "$work"' EXIT
+    # 首装在内核事务内排他创建；既有同名表不能被首装替换。
+    render_firewall_base "$port" "$ssh_scope" 'create ' > "$candidate"
+    render_firewall_config "$port" "$ssh_scope" > "$persist"
+    chmod 0644 -- "$persist"
+    nft -c -f "$candidate" || fail 'nftables 候选预检失败，主配置未更改。'
+    [[ $(ssh_snapshot) == "$ssh_after" && $(firewall_state "$port" "$ssh_scope") == fresh ]] \
+        || fail '预检后 SSH 监听或防火墙状态已变化，请重新核对。'
+    if absent "$fragments"; then
+        install -d -m 0755 -- "$fragments" || fail "无法创建空的业务片段目录：$fragments"
+    fi
+    check_fragment_slot
+    nft -c -f "$persist" || fail 'nftables 持久化主配置预检失败，主配置未更改。'
+    nft -f "$candidate" || fail 'nftables 候选加载失败，主配置未更改。'
+    mv -fT --no-copy -- "$persist" "$config" \
+        || fail "规则已加载，但主配置发布失败：$config。请分别核对运行态与磁盘。"
+    systemctl enable nftables.service \
+        || fail '规则已加载且主配置已发布，开机启用失败。请检查 nftables.service。'
+    [[ $(firewall_state "$port" "$ssh_scope") == ready ]] \
+        || fail '规则已加载且主配置已发布，但终态回读不符。请保持当前 SSH 并检查规则和开机启用。'
+    printf '✓ nftables 底座已就绪，SSH 端口 %s；请保留当前会话并从新终端验证 IPv4 SSH。\n' "$port"
 }
 
 main() {
     if (( $# > 1 )) || { (( $# == 1 )) && [[ "$1" != "--help" ]]; }; then
-        printf '✘ 不支持的参数: %s\n' "$*" >&2
-        printf '用法: %s [--help]\n' "$0" >&2
+        printf '✗ 不支持的参数: %s\n' "$*" >&2
+        printf '用法: sudo bash %s [--help]\n' "$0" >&2
         return 2
     fi
     case "${1:-}" in
         "")
             validate_arch_host || return 1
-            validate_user_environment || return 1
+            (( EUID == 0 )) || fail "请以 root 或 sudo 运行 nftables-init.sh"
             run_firewall_init
             ;;
         --help)
-            printf '用法: %s [--help]\n' "$0"
+            printf '用法: sudo bash %s [--help]\n' "$0"
             printf '执行 Arch Linux 宿主 nftables 防火墙底座首次安装。\n'
             ;;
     esac

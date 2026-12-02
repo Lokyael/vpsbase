@@ -1,40 +1,17 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-    搜索与 AI 助理切断基线
-
+    Windows 搜索与索引基线
 .DESCRIPTION
-    Windows 11 搜索功能纯净化、Copilot 助理阻断与联机必应建议切断基准模块。
-    1. 专为 PowerShell 7+ (pwsh) 编写，遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)。
-    2. Copilot 应用移除由组件模块的明确 Appx 清单负责，不以旧侧栏策略推断新应用状态。
-    3. 停用原生 WSearch 索引服务，降低后台磁盘与 CPU 静默开销。
-    4. 关闭系统搜索 UI，仅保留资源管理器搜索历史策略作为独立偏好。
-
+    关闭 Windows 11 搜索 UI 入口、搜索高亮与任务栏搜索框，停用 WSearch 索引服务并独立收敛资源管理器搜索建议历史。
 .PARAMETER Action
-    操作模式:
-    - Sync  : 增量收敛加固 (默认，仅修复实机偏离项，保持合规项不动)
-    - Check : 状态体检巡检 (只读诊断受控属性对比，零写入安全退出)
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行单向收敛。
-
-.EXAMPLE
-    # 只读体检巡检
-    pwsh -File .\desktop\os\modules\search.ps1 -Action Check
-
-    # 交互式检查与加固
-    pwsh -File .\desktop\os\modules\search.ps1
-
-    # 无交互一键全量对齐
-    pwsh -File .\desktop\os\modules\search.ps1 -Yes
+    操作模式：Sync（默认）、Check（只读）。
 #>
 
 [CmdletBinding()]
 param(
     [ValidateSet("Sync", "Check")]
-    [string]$Action = "Sync",
-
-    [switch]$Yes
+    [string]$Action = "Sync"
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,20 +19,18 @@ $ErrorActionPreference = "Stop"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】此脚本针对 PowerShell 7 (pwsh) 现代运行时深度定制，严禁在 Windows PowerShell 5.1 下执行！"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
     throw "【权限错误】此脚本必须以管理员身份运行！请右键 pwsh 选择 [以管理员身份运行] 后重新执行。"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$consoleUser] 不一致！为防配置污染，请直接在桌面登录用户会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 # ==============================================================================
@@ -107,6 +82,14 @@ function Get-RegVal {
 function Test-RegDword {
     param([string]$Path, [string]$Name, [int]$ExpectedValue)
     return (Get-RegVal $Path $Name) -eq "$ExpectedValue" -and (Get-RegKind $Path $Name) -eq 'DWord'
+}
+
+function Format-RegDwordActual {
+    param([string]$Path, [string]$Name, [int]$ExpectedValue)
+    $val = Get-RegVal $Path $Name
+    $kind = Get-RegKind $Path $Name
+    if ($val -eq "$ExpectedValue" -and $kind -ne 'DWord') { return "$val ($kind)" }
+    return $val
 }
 
 function Get-ServiceDisableState {
@@ -163,8 +146,8 @@ $Rules = @(
         Purpose = "在 Windows 11 22H2 及以后关闭系统搜索 UI 及入口"
         Impact  = "开始菜单输入搜索、搜索快捷键与任务栏搜索入口不可用；不保留本地应用／设置搜索"
         Check   = {
-            $val = Get-RegVal "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" "DisableSearch"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search"
+            return @{ Actual = (Format-RegDwordActual $key "DisableSearch" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "DisableSearch" 1) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search" "DisableSearch" 1
@@ -176,8 +159,8 @@ $Rules = @(
         Purpose = "关闭 File Explorer 搜索框的近期查询建议，并阻止新查询写入注册表历史"
         Impact  = "不再显示近期搜索词；属性值匹配仍可显示，不清空已有历史，不作为网络传输控制"
         Check   = {
-            $val = Get-RegVal "HKCU:\Software\Policies\Microsoft\Windows\Explorer" "DisableSearchBoxSuggestions"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKCU:\Software\Policies\Microsoft\Windows\Explorer"
+            return @{ Actual = (Format-RegDwordActual $key "DisableSearchBoxSuggestions" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "DisableSearchBoxSuggestions" 1) }
         }
         Apply   = {
             Set-RegDword "HKCU:\Software\Policies\Microsoft\Windows\Explorer" "DisableSearchBoxSuggestions" 1
@@ -203,8 +186,8 @@ $Rules = @(
 
 # 阶段 1: Plan & Diff
 Write-Host "`n====================================================================" -ForegroundColor Cyan
-Write-Host "  搜索与 AI 助理切断基线巡检 (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查")) -ForegroundColor DarkGray
+Write-Host "  Windows 搜索与索引基线巡检 (pwsh 7+)" -ForegroundColor Cyan
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查" -f $Action) -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 $AuditBoard = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -230,11 +213,11 @@ foreach ($rule in $Rules) {
     $expectedStr = "$($res.Expected)"
 
     $AuditBoard.Add([PSCustomObject]@{
-        状态     = if ($isPass) { " ✔" } else { " ▲" }
+        状态     = if ($isPass) { " ✓" } else { " ◊" }
         规则     = $rule.Name
         实机     = $actualStr
         基线     = $expectedStr
-        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✔ 合规" } else { "✘ 偏离" }
+        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✓ 合规" } else { "✗ 偏离" }
     })
 
     if (-not $isPass -and -not $res.IsUnknown) {
@@ -246,7 +229,7 @@ foreach ($rule in $Rules) {
     }
 }
 
-Write-Host "`n▶ [巡检看板] 搜索与 Copilot 原子受控属性审计清单:" -ForegroundColor Cyan
+Write-Host "`n↦ [巡检看板] Windows 搜索与索引原子受控属性审计清单:" -ForegroundColor Cyan
 $AuditBoard | Select-Object 状态, 规则, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
 
 if ($probeErrors.Count -gt 0) {
@@ -255,44 +238,42 @@ if ($probeErrors.Count -gt 0) {
 
 $driftCount = $PendingItems.Count
 if ($driftCount -eq 0) {
-    Write-Host "✔ [状态合规] 搜索与 AI 助理切断基线全部合规，无需调整。`n" -ForegroundColor Green
+    Write-Host "✓ [状态合规] Windows 搜索与索引基线全部合规，无需调整。`n" -ForegroundColor Green
     return
 }
 
-Write-Host ("▲ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
+Write-Host ("◊ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
 
 if ($Action -eq "Check") {
-    Write-Host "○ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
+    Write-Host "∅ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
     return
 }
 
 # 阶段 2: Gate (Shift-Left: 目的与影响结构化直出)
-if (-not $Yes) {
-    Write-Host "`n▶ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
-    Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
-    $idx = 1
-    foreach ($p in $PendingItems) {
-        Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
-        Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
-        Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
-        Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
-        $idx++
-    }
+Write-Host "`n↦ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
+Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
+$idx = 1
+foreach ($p in $PendingItems) {
+    Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
+    Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
+    Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
+    Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
+    $idx++
+}
 
-    $gateInput = (Read-Host "`n确认对齐上述 $driftCount 项搜索加固基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
-    if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
-    if ($gateInput -match '^[Qq]$') {
-        Write-Host "[-] 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
-        return
-    }
-    if ($gateInput -match '^[Nn]') {
-        Write-Host "[-] 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
-        return
-    }
+$gateInput = (Read-Host "`n确认对齐上述 $driftCount 项搜索加固基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
+if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
+if ($gateInput -match '^[Qq]$') {
+    Write-Host "∅ 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
+    return
+}
+if ($gateInput -match '^[Nn]') {
+    Write-Host "∅ 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
+    return
 }
 
 # 阶段 3: Apply
-Write-Host "`n▶ 正在单向对齐搜索与 Copilot 切断基线..." -ForegroundColor Cyan
+Write-Host "`n↦ 正在单向对齐 Windows 搜索与索引基线..." -ForegroundColor Cyan
 $appliedCount = 0
 $applyErrors = [System.Collections.Generic.List[string]]::new()
 
@@ -315,6 +296,6 @@ if ($applyErrors.Count -gt 0) {
 
 # 阶段 4: Report
 Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host ("  ✔ [搜索加固完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
+Write-Host ("  ✓ [搜索加固完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
 Write-Host "====================================================================`n" -ForegroundColor Green
 return

@@ -2,46 +2,17 @@
 <#
 .SYNOPSIS
     硬件调度与性能底层基准
-
 .DESCRIPTION
-    Windows 11 硬件底层调度、电源计划巡检、快速启动禁用与内核性能优化模块。
-    1. 专为 PowerShell 7+ (pwsh) 编写，遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)。
-    2. 巡检活动电源计划（锁定平衡方案，避免单核睿频被压制与待机积热）。
-    3. 通过关闭休眠同时关闭快速启动，不单独纳管 HiberbootEnabled。
-    4. 解除 MAX_PATH 260 字符长路径限制。
-    5. 固化硬件时钟为 UTC (RealTimeIsUniversal) 并停用自动时区服务，消除双系统/装机时钟漂移与位置遥测。
-    6. 固化系统时区为 Singapore Standard Time (UTC+8 / Asia/Singapore)。
-    7. 启用全局 Unicode UTF-8 代码页 (ACP/OEMCP/MACCP = 65001)，根除现代工具链与终端乱码。
-    8. 关闭休眠与休眠文件，不保留断电工作集或 reduced 文件。
-    9. 系统崩溃蓝屏停止自动重启并锁定小型转储 (AutoReboot=0, Minidump)，保护排障现场与内存隐私。
-    10. 配置 PreventDeviceEncryption=1，并将系统卷及固定数据卷完全解密；移动卷不纳管，转换未完成不报合规。
-    11. USB 选择性挂起：接通电源禁用以优先保障 USB 音频稳定性，电池供电保持启用；效果取决于外设和驱动。
-
+    只读前置验收 BitLocker 策略与固定卷完全解密状态；收敛平衡电源方案下 AC/DC USB 选择性挂起、
+    关闭休眠/快速启动/混合睡眠、系统设备电源管理、UTC 硬件时钟、UTC+8 时区与全局 UTF-8 代码页。
 .PARAMETER Action
-    操作模式:
-    - Sync  : 增量收敛加固 (默认，仅修复实机偏离项，保持合规项不动)
-    - Check : 状态体检巡检 (只读诊断受控属性对比，零写入安全退出)
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行单向收敛。
-
-.EXAMPLE
-    # 只读体检巡检
-    pwsh -File .\desktop\os\modules\performance.ps1 -Action Check
-
-    # 交互式检查与加固
-    pwsh -File .\desktop\os\modules\performance.ps1
-
-    # 无交互一键全量对齐
-    pwsh -File .\desktop\os\modules\performance.ps1 -Yes
+    操作模式：Sync（默认）、Check（只读）。
 #>
 
 [CmdletBinding()]
 param(
     [ValidateSet("Sync", "Check")]
-    [string]$Action = "Sync",
-
-    [switch]$Yes
+    [string]$Action = "Sync"
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,20 +20,18 @@ $ErrorActionPreference = "Stop"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】此脚本针对 PowerShell 7 (pwsh) 现代运行时深度定制，严禁在 Windows PowerShell 5.1 下执行！"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
     throw "【权限错误】此脚本必须以管理员身份运行！请右键 pwsh 选择 [以管理员身份运行] 后重新执行。"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$consoleUser] 不一致！为防配置污染，请直接在桌面登录用户会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 # ==============================================================================
@@ -114,6 +83,14 @@ function Get-RegVal {
 function Test-RegDword {
     param([string]$Path, [string]$Name, [int]$ExpectedValue)
     return (Get-RegVal $Path $Name) -eq "$ExpectedValue" -and (Get-RegKind $Path $Name) -eq 'DWord'
+}
+
+function Format-RegDwordActual {
+    param([string]$Path, [string]$Name, [int]$ExpectedValue)
+    $val = Get-RegVal $Path $Name
+    $kind = Get-RegKind $Path $Name
+    if ($val -eq "$ExpectedValue" -and $kind -ne 'DWord') { return "$val ($kind)" }
+    return $val
 }
 
 function Get-ServiceDisableState {
@@ -192,7 +169,9 @@ namespace WindowsPower {
 }
 
 function Get-HibernationState {
-    $enabled = Get-RegVal 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HibernateEnabled'
+    $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power'
+    $enabled = Format-RegDwordActual $key 'HibernateEnabled' 0
+    $enabledOk = Test-RegDword $key 'HibernateEnabled' 0
     $file = Join-Path $env:SystemDrive 'hiberfil.sys'
     try { $item = Get-Item -LiteralPath $file -Force -ErrorAction Stop }
     catch {
@@ -202,14 +181,16 @@ function Get-HibernationState {
     return @{
         Actual = "HibernateEnabled=$enabled, HiberFilePresent=$($null -ne $item)"
         Expected = 'HibernateEnabled=0, HiberFilePresent=False (配置终态)'
-        IsCompliant = ($enabled -eq '0' -and $null -eq $item)
+        IsCompliant = ($enabledOk -and $null -eq $item)
     }
 }
 
 function Invoke-BitLockerVolumeMethod {
     param(
         [Parameter(Mandatory = $true)]$Volume,
-        [Parameter(Mandatory = $true)][string]$Method
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('GetLockStatus', 'GetConversionStatus', 'GetProtectionStatus')]
+        [string]$Method
     )
     $result = Invoke-CimMethod -InputObject $Volume -MethodName $Method -ErrorAction Stop
     [uint32]$code = 0
@@ -217,9 +198,6 @@ function Invoke-BitLockerVolumeMethod {
         throw "BitLocker [$($Volume.DeviceID)] $Method 返回码未知。"
     }
     if ($code -ne 0) {
-        if ($Method -ceq 'Decrypt' -and $code -eq 0x80310029u) {
-            throw "BitLocker 卷 [$($Volume.DeviceID)] 存在自动解锁密钥依赖 (Win32=0x80310029)；先确认相关卷及独立恢复材料并人工处理，不自动清除密钥。"
-        }
         throw ("BitLocker [{0}] {1} 失败 (Win32=0x{2:X8})。" -f $Volume.DeviceID, $Method, $code)
     }
     return $result
@@ -243,7 +221,7 @@ function Get-BitLockerFixedVolumeState {
             $lock = Invoke-BitLockerVolumeMethod $volume GetLockStatus
             [uint32]$lockStatus = 0
             if (-not [uint32]::TryParse([string]$lock.LockStatus, [ref]$lockStatus) -or $lockStatus -ne 0) {
-                throw "BitLocker 固定卷 [$id] 锁定或锁定状态未知；请确认恢复材料并自行解锁后重跑。"
+                throw "BitLocker 固定卷 [$id] 锁定或锁定状态未知；请由装机方核对该卷。"
             }
             # 使用方法读取当前状态，不依赖枚举时的缓存属性。
             $conversion = Invoke-BitLockerVolumeMethod $volume GetConversionStatus
@@ -258,7 +236,7 @@ function Get-BitLockerFixedVolumeState {
             $name = if ([string]::IsNullOrWhiteSpace($volume.DriveLetter)) { $id } else { "$($volume.DriveLetter) [$id]" }
             $statusName = @('FullyDecrypted', 'FullyEncrypted', 'EncryptionInProgress', 'DecryptionInProgress', 'EncryptionPaused', 'DecryptionPaused')[$status]
             [pscustomobject]@{
-                Volume = $volume; DeviceID = $id; VolumeType = $type; Status = $status
+                VolumeType = $type
                 IsCompliant = ($status -eq 0 -and $percent -eq 0 -and $protected -eq 0)
                 Actual = "$name ${statusName}, $percent%, Protection=$protected"
             }
@@ -268,46 +246,17 @@ function Get-BitLockerFixedVolumeState {
     return $states
 }
 
-function Get-BitLockerDisabledState {
+function Get-BitLockerInstallState {
     $volumes = @(Get-BitLockerFixedVolumeState)
     $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker'
-    $policy = Test-RegDword $key 'PreventDeviceEncryption' 1
+    $name = 'PreventDeviceEncryption'
+    $value = Get-RegVal $key $name
+    $kind = Get-RegKind $key $name
     return @{
-        Actual = "PreventDeviceEncryption=$(Get-RegVal $key 'PreventDeviceEncryption'); $($volumes.Actual -join '; ')"
+        Actual = "$name=$value (类型=$kind); $($volumes.Actual -join '; ')"
         Expected = 'PreventDeviceEncryption=1 (DWORD); 系统卷及固定数据卷 FullyDecrypted, 0%, Protection=0'
-        IsCompliant = ($policy -and @($volumes | Where-Object { -not $_.IsCompliant }).Count -eq 0)
-        Volumes = $volumes
+        IsCompliant = ($value -ceq '1' -and $kind -ceq 'DWord' -and @($volumes | Where-Object { -not $_.IsCompliant }).Count -eq 0)
     }
-}
-
-function Disable-ManagedBitLocker {
-    # 完整复查后才写策略；不以解密补偿查询失败，不清除任何自动解锁密钥。
-    $before = Get-BitLockerDisabledState
-    Set-RegDword 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker' 'PreventDeviceEncryption' 1
-    $errors = [System.Collections.Generic.List[string]]::new()
-    foreach ($target in ($before.Volumes | Sort-Object VolumeType -Descending)) {
-        try {
-            $current = @(Get-BitLockerFixedVolumeState | Where-Object DeviceID -IEQ $target.DeviceID)
-            if ($current.Count -ne 1) { throw "BitLocker 固定卷 [$($target.DeviceID)] 已消失或身份变化。" }
-            $state = $current[0]
-            if ($state.IsCompliant -or $state.Status -eq 3) { continue }
-            $null = Invoke-BitLockerVolumeMethod $state.Volume Decrypt
-            $after = @(Get-BitLockerFixedVolumeState | Where-Object DeviceID -IEQ $target.DeviceID)
-            if ($after.Count -ne 1 -or (-not $after[0].IsCompliant -and $after[0].Status -ne 3)) {
-                throw "BitLocker 卷 [$($target.DeviceID)] 解密调用后未进入解密中或完全解密状态。"
-            }
-        } catch { $errors.Add($_.Exception.Message) }
-    }
-    try {
-        $final = Get-BitLockerDisabledState
-        $pending = @($final.Volumes | Where-Object { -not $_.IsCompliant })
-        if (-not $final.IsCompliant) {
-            $detail = $pending.Actual -join '; '
-            Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData "BitLocker 尚未关闭完成：$detail。解密中请等待后重跑 Check；锁定／自动解锁依赖按错误处理。"
-            $errors.Add("BitLocker 尚未达到完全解密终态：$($final.Actual)")
-        }
-    } catch { $errors.Add($_.Exception.Message) }
-    if ($errors.Count -gt 0) { throw ($errors -join '; ') }
 }
 
 # ==============================================================================
@@ -320,8 +269,10 @@ $Rules = @(
         Purpose = "锁定平衡电源计划，保留系统根据 CPU 负载动态调度单核睿频机制，消除待机积热"
         Impact  = "某些希望无视发热与能耗、强行压榨最高持续全核主频的极限超频跑分场景不适用"
         Check   = {
+            $global:LASTEXITCODE = $null
             $activeScheme = powercfg /getactivescheme 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0) { throw "查询电源方案失败 (退出码 $LASTEXITCODE)：$activeScheme" }
+            $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+            if ($exitCode -ne 0) { throw "查询电源方案失败 (退出码 $exitCode)：$activeScheme" }
             $isPass = ($activeScheme -match "381b4222-f694-41f0-9685-ff5bb260df2e")
             return @{
                 Actual      = if ($isPass) { "平衡方案" } else { "非平衡方案" }
@@ -330,9 +281,14 @@ $Rules = @(
             }
         }
         Apply   = {
+            $global:LASTEXITCODE = $null
             & powercfg -setactive 381b4222-f694-41f0-9685-ff5bb260df2e
-            if ($LASTEXITCODE -ne 0) { throw "设置平衡电源方案失败 (退出码 $LASTEXITCODE)。" }
+            $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+            if ($exitCode -ne 0) { throw "设置平衡电源方案失败 (退出码 $exitCode)。" }
+            $global:LASTEXITCODE = $null
             $active = powercfg /getactivescheme 2>&1 | Out-String
+            $readExit = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+            if ($readExit -ne 0) { throw "回读平衡电源方案失败 (退出码 $readExit)：$active" }
             if ($active -notmatch "381b4222-f694-41f0-9685-ff5bb260df2e") {
                 throw "设置平衡电源方案后活动方案校验失败。"
             }
@@ -360,14 +316,28 @@ $Rules = @(
         Apply   = {
             $subgroup = "2a737441-1930-4402-8d77-b2bebba308a3"
             $setting  = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226"
-            & powercfg /setacvalueindex 381b4222-f694-41f0-9685-ff5bb260df2e $subgroup $setting 0
-            if ($LASTEXITCODE -ne 0) { throw "设置 USB AC 策略失败 (退出码 $LASTEXITCODE)。" }
-            & powercfg /setdcvalueindex 381b4222-f694-41f0-9685-ff5bb260df2e $subgroup $setting 1
-            if ($LASTEXITCODE -ne 0) { throw "设置 USB DC 策略失败 (退出码 $LASTEXITCODE)。" }
-            & powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e
-            if ($LASTEXITCODE -ne 0) { throw "加载 USB 电源策略失败 (退出码 $LASTEXITCODE)。" }
+            $current  = Get-PowerSettingIndices -Subgroup $subgroup -Setting $setting -SchemeGuid '381b4222-f694-41f0-9685-ff5bb260df2e'
+            if ($current.AC -ne 0) {
+                $global:LASTEXITCODE = $null
+                & powercfg /setacvalueindex 381b4222-f694-41f0-9685-ff5bb260df2e $subgroup $setting 0
+                $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+                if ($exitCode -ne 0) { throw "设置 USB AC 策略失败 (退出码 $exitCode)。" }
+            }
+            if ($current.DC -ne 1) {
+                $global:LASTEXITCODE = $null
+                & powercfg /setdcvalueindex 381b4222-f694-41f0-9685-ff5bb260df2e $subgroup $setting 1
+                $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+                if ($exitCode -ne 0) { throw "设置 USB DC 策略失败 (退出码 $exitCode)。" }
+            }
             $after = Get-PowerSettingIndices -Subgroup $subgroup -Setting $setting -SchemeGuid '381b4222-f694-41f0-9685-ff5bb260df2e'
             if ($after.AC -ne 0 -or $after.DC -ne 1) { throw 'USB 电源策略写入后配置校验失败。' }
+            $global:LASTEXITCODE = $null
+            & powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e
+            $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+            if ($exitCode -ne 0) {
+                Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData 'USB 电源策略索引已写入平衡方案，但激活重载未完成；请在管理员 pwsh 执行 powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e（配置匹配的重跑不会重试加载）。'
+                throw "加载 USB 电源策略失败 (退出码 $exitCode)。"
+            }
         }
     },
     [PSCustomObject]@{
@@ -376,8 +346,8 @@ $Rules = @(
         Purpose = "突破 Win32 260 字符限制，保障深层嵌套工程正常读写与编译构建"
         Impact  = "极少数 20 年前未适配长路径 API 的上古老旧 32 位工具可能无法正确处理超长路径"
         Check   = {
-            $val = Get-RegVal "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" "LongPathsEnabled"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem"
+            return @{ Actual = (Format-RegDwordActual $key "LongPathsEnabled" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "LongPathsEnabled" 1) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" "LongPathsEnabled" 1
@@ -389,8 +359,8 @@ $Rules = @(
         Purpose = "将主板 CMOS 硬件时钟锚定为国际标准 UTC 时间，消除双系统与冷启动离线时钟漂移"
         Impact  = "主板硬件时钟将直接存储 UTC 时间而非本地时间"
         Check   = {
-            $val = Get-RegVal "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" "RealTimeIsUniversal"
-            return @{ Actual = $val; Expected = "1"; IsCompliant = ($val -eq "1") }
+            $key = "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation"
+            return @{ Actual = (Format-RegDwordActual $key "RealTimeIsUniversal" 1); Expected = "1"; IsCompliant = (Test-RegDword $key "RealTimeIsUniversal" 1) }
         }
         Apply   = {
             Set-RegDword "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation" "RealTimeIsUniversal" 1
@@ -431,12 +401,19 @@ $Rules = @(
         Impact  = "极少数未采用 Unicode 的数十年前老旧非 Unicode 软件可能出现界面文本异常（需重启计算机生效）"
         Check   = {
             $nls = "HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage"
-            $acp = Get-RegVal $nls "ACP"
-            $oemcp = Get-RegVal $nls "OEMCP"
-            $maccp = Get-RegVal $nls "MACCP"
-            $isPass = ($acp -eq "65001" -and $oemcp -eq "65001" -and $maccp -eq "65001")
+            $names = @("ACP", "OEMCP", "MACCP")
+            $actualParts = @()
+            $isPass = $true
+            foreach ($n in $names) {
+                $v = Get-RegVal $nls $n
+                $k = Get-RegKind $nls $n
+                $ok = ($v -ceq "65001" -and $k -ceq "String")
+                if (-not $ok) { $isPass = $false }
+                $disp = if ($v -ceq "65001" -and $k -cne "String") { "$v ($k)" } else { $v }
+                $actualParts += "$n=$disp"
+            }
             return @{
-                Actual      = "ACP=$acp, OEMCP=$oemcp, MACCP=$maccp"
+                Actual      = ($actualParts -join ", ")
                 Expected    = "ACP=65001, OEMCP=65001, MACCP=65001"
                 IsCompliant = $isPass
             }
@@ -444,11 +421,18 @@ $Rules = @(
         Apply   = {
             $nls = "HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage"
             Ensure-RegKey $nls
-            Set-ItemProperty -Path $nls -Name "ACP" -Type String -Value "65001" -Force
-            Set-ItemProperty -Path $nls -Name "OEMCP" -Type String -Value "65001" -Force
-            Set-ItemProperty -Path $nls -Name "MACCP" -Type String -Value "65001" -Force
-            if ((Get-RegVal $nls "ACP") -ne "65001" -or (Get-RegVal $nls "OEMCP") -ne "65001" -or (Get-RegVal $nls "MACCP") -ne "65001") {
-                throw "全局 UTF-8 代码页写入后校验失败。"
+            $changed = $false
+            foreach ($n in @("ACP", "OEMCP", "MACCP")) {
+                if ((Get-RegVal $nls $n) -cne "65001" -or (Get-RegKind $nls $n) -cne "String") {
+                    Set-ItemProperty -Path $nls -Name $n -Type String -Value "65001" -Force -ErrorAction Stop
+                    if ((Get-RegVal $nls $n) -cne "65001" -or (Get-RegKind $nls $n) -cne "String") {
+                        throw "全局 UTF-8 代码页写入后校验失败：$n"
+                    }
+                    $changed = $true
+                }
+            }
+            if ($changed) {
+                Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData '全局 UTF-8 代码页 (65001) 配置已写入；需要重启计算机使系统代码页加载生效。'
             }
         }
     },
@@ -459,8 +443,10 @@ $Rules = @(
         Impact  = "不再支持断电保留工作集、混合睡眠及快速启动；不影响普通睡眠本身"
         Check   = { Get-HibernationState }
         Apply   = {
+            $global:LASTEXITCODE = $null
             & powercfg /hibernate off
-            if ($LASTEXITCODE -ne 0) { throw "关闭休眠失败 (退出码 $LASTEXITCODE)。" }
+            $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+            if ($exitCode -ne 0) { throw "关闭休眠失败 (退出码 $exitCode)。" }
             $after = Get-HibernationState
             if (-not $after.IsCompliant) { throw "休眠关闭后未达到配置终态：$($after.Actual)" }
         }
@@ -471,9 +457,10 @@ $Rules = @(
         Purpose = "蓝屏死机时禁止自动重启，保留屏幕错误代码与驱动文件名以供排障；转储模式锁定为 256KB 小型转储 (Minidump)，消除巨型 Dump 占用磁盘与内存敏感数据外泄风险"
         Impact  = "发生罕见蓝屏时需长按电源键手动重启系统；无法提取全量物理内存镜像用于深度驱动逆向"
         Check   = {
-            $ar = Get-RegVal "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl" "AutoReboot"
-            $cd = Get-RegVal "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl" "CrashDumpEnabled"
-            $isPass = ($ar -eq "0" -and $cd -eq "3")
+            $ccKey = "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl"
+            $ar = Format-RegDwordActual $ccKey "AutoReboot" 0
+            $cd = Format-RegDwordActual $ccKey "CrashDumpEnabled" 3
+            $isPass = ((Test-RegDword $ccKey "AutoReboot" 0) -and (Test-RegDword $ccKey "CrashDumpEnabled" 3))
             return @{ Actual = "AutoReboot=$ar, CrashDump=$cd"; Expected = "AutoReboot=0, CrashDump=3"; IsCompliant = $isPass }
         }
         Apply   = {
@@ -484,11 +471,11 @@ $Rules = @(
     },
     [PSCustomObject]@{
         Id      = "bitlocker-prevent-device-encryption"
-        Name    = "关闭固定卷 BitLocker 并禁止自动设备加密"
-        Purpose = "系统卷及固定数据卷达到完全解密、0%、保护关闭，并配置 PreventDeviceEncryption=1"
-        Impact  = "将解密所有受控固定卷（含被识别为固定卷的外接盘），失去 BitLocker 离线保护；先备份数据和恢复材料。不改移动卷，不自动解锁或清除自动解锁密钥；后台解密未完成不算合规。不保证阻止管理员或组织策略重新启用"
-        Check   = { Get-BitLockerDisabledState }
-        Apply   = { Disable-ManagedBitLocker }
+        Name    = "BitLocker 安装验收"
+        Purpose = "核验安装阶段已禁止自动设备加密且固定卷完全解密"
+        Impact  = "只读；验收失败阻断本模块"
+        Check   = { Get-BitLockerInstallState }
+        Apply   = $null
     }
 )
 
@@ -499,12 +486,13 @@ $Rules = @(
 # 阶段 1: Plan & Diff
 Write-Host "`n====================================================================" -ForegroundColor Cyan
 Write-Host "  硬件调度与性能底层基准巡检 (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查")) -ForegroundColor DarkGray
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查" -f $Action) -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 $AuditBoard = [System.Collections.Generic.List[PSCustomObject]]::new()
 $PendingItems = [System.Collections.Generic.List[PSCustomObject]]::new()
 $probeErrors = [System.Collections.Generic.List[string]]::new()
+$preconditionErrors = [System.Collections.Generic.List[string]]::new()
 
 foreach ($rule in $Rules) {
     $res = $null
@@ -525,69 +513,75 @@ foreach ($rule in $Rules) {
     $expectedStr = "$($res.Expected)"
 
     $AuditBoard.Add([PSCustomObject]@{
-        状态     = if ($isPass) { " ✔" } else { " ▲" }
+        状态     = if ($isPass) { " ✓" } else { " ◊" }
         规则     = $rule.Name
         实机     = $actualStr
         基线     = $expectedStr
-        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✔ 合规" } else { "✘ 偏离" }
+        状态判定 = if ($res.IsUnknown) { "? 未知" } elseif ($isPass) { "✓ 合规" } else { "✗ 偏离" }
     })
 
     if (-not $isPass -and -not $res.IsUnknown) {
-        $PendingItems.Add([PSCustomObject]@{
-            Rule        = $rule
-            Actual      = $actualStr
-            Expected    = $expectedStr
-        })
+        if ($null -eq $rule.Apply) {
+            $preconditionErrors.Add("$($rule.Name)：$actualStr；要求 $expectedStr")
+        } else {
+            $PendingItems.Add([PSCustomObject]@{
+                Rule        = $rule
+                Actual      = $actualStr
+                Expected    = $expectedStr
+            })
+        }
     }
 }
 
-Write-Host "`n▶ [巡检看板] 性能底层原子受控属性审计清单:" -ForegroundColor Cyan
+Write-Host "`n↦ [巡检看板] 性能底层原子受控属性审计清单:" -ForegroundColor Cyan
 $AuditBoard | Select-Object 状态, 规则, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
 
-if ($probeErrors.Count -gt 0) {
-    throw "本模块存在无法确认的属性，未执行任何写入：$($probeErrors -join '; ')"
+if ($probeErrors.Count -gt 0 -or $preconditionErrors.Count -gt 0) {
+    $problems = @(
+        if ($probeErrors.Count -gt 0) { "无法确认的属性：$($probeErrors -join '; ')" }
+        if ($preconditionErrors.Count -gt 0) { "必备前提不满足：$($preconditionErrors -join '; ')" }
+    )
+    throw "性能模块验收失败：$($problems -join '；')。请核对上述项目后重新运行 Check。"
 }
 
 $driftCount = $PendingItems.Count
 if ($driftCount -eq 0) {
-    Write-Host "✔ [状态合规] 硬件调度与性能底层基准全部合规，无需调整。`n" -ForegroundColor Green
+    Write-Host "✓ [状态合规] 硬件调度与性能底层基准全部合规，无需调整。`n" -ForegroundColor Green
     return
 }
 
-Write-Host ("▲ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
+Write-Host ("◊ 共检测到 {0} 项原子受控属性偏离工程基线。" -f $driftCount) -ForegroundColor Yellow
 
 if ($Action -eq "Check") {
-    Write-Host "○ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
+    Write-Host "∅ 当前处于 -Action Check 只读巡检模式，未执行任何系统改动。`n" -ForegroundColor DarkGray
     return
 }
 
 # 阶段 2: Gate (Shift-Left: 目的与影响结构化直出)
-if (-not $Yes) {
-    Write-Host "`n▶ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
-    Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
-    $idx = 1
-    foreach ($p in $PendingItems) {
-        Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
-        Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
-        Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
-        Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
-        $idx++
-    }
+Write-Host "`n↦ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
+Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
+$idx = 1
+foreach ($p in $PendingItems) {
+    Write-Host ("`n   [{0}] {1}" -f $idx, $p.Rule.Name) -ForegroundColor Yellow
+    Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: {1}" -f $p.Actual, $p.Expected) -ForegroundColor DarkGray
+    Write-Host ("       - [目的] {0}" -f $p.Rule.Purpose) -ForegroundColor White
+    Write-Host ("       - [影响] {0}" -f $p.Rule.Impact) -ForegroundColor Gray
+    $idx++
+}
 
-    $gateInput = (Read-Host "`n确认对齐上述 $driftCount 项性能与硬件基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
-    if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
-    if ($gateInput -match '^[Qq]$') {
-        Write-Host "[-] 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
-        return
-    }
-    if ($gateInput -match '^[Nn]') {
-        Write-Host "[-] 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
-        return
-    }
+$gateInput = (Read-Host "`n确认对齐上述 $driftCount 项性能与硬件基线？[Y] 确认执行 / [N] 跳过本模块 / [Q] 退出 (默认 Y)").Trim()
+if ($gateInput -notin @('', 'Y', 'N', 'Q')) { throw '无效授权输入；未执行本模块写入。' }
+if ($gateInput -match '^[Qq]$') {
+    Write-Host "∅ 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
+    return
+}
+if ($gateInput -match '^[Nn]') {
+    Write-Host "∅ 跳过本模块基准对齐。`n" -ForegroundColor DarkGray
+    return
 }
 
 # 阶段 3: Apply
-Write-Host "`n▶ 正在单向对齐硬件调度与性能基线..." -ForegroundColor Cyan
+Write-Host "`n↦ 正在单向对齐硬件调度与性能基线..." -ForegroundColor Cyan
 $appliedCount = 0
 $applyErrors = [System.Collections.Generic.List[string]]::new()
 
@@ -610,6 +604,6 @@ if ($applyErrors.Count -gt 0) {
 
 # 阶段 4: Report
 Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host ("  ✔ [性能优化完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
+Write-Host ("  ✓ [性能优化完成] 成功对齐 {0} / {1} 项基线配置" -f $appliedCount, $driftCount) -ForegroundColor Green
 Write-Host "====================================================================`n" -ForegroundColor Green
 return

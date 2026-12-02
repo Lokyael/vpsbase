@@ -1,49 +1,19 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 <#
 .SYNOPSIS
     系统基础运行库与应用底座 (Scoop / VC++ / .NET / WebView2 / Git 通用配置 / 7-Zip 极简集成)
-
 .DESCRIPTION
-    Windows 11 桌面与应用底层包管理器底座与核心通用运行库声明式校验与自动化补齐工具。
-    1. 专为 PowerShell 7+ (pwsh) 编写，遵循声明式五阶管线 (Plan -> Diff -> Gate -> Apply -> Report)。
-    2. 全面迁移至官方权威直链与原厂静默安装，彻底移除对 WinGet / App Installer 的外部脆弱依赖。
-    3. 集成 Scoop 应用包管理器自举与核心基础工具链配置 (git, 7zip, aria2, pwsh, extras bucket)。
-    4. 涵盖核心基础运行时依赖与通用工具偏好规范：
-       - Scoop 包管理器底座与核心工具链 (git, 7zip, aria2, pwsh) 及 aria2 高性能切片配置；
-       - Git 全局基础通用偏好规范 (锁定 LF 换行、统一 UTF-8 编码、main 默认分支与分支追踪/清理，不碰个人身份)；
-       - 7-Zip 原生外壳集成与核心压缩格式双击只读浏览关联 (平铺模式、掩码 0x104 直出、.zip/.7z/.rar/.tar/.gz 关联)；
-       - Visual C++ 2015-2022 Redistributable (x64 与 x86 成对运行库，永久 aka.ms 权威直链)；
-       - .NET 10.0 Desktop Runtime (x64 最新 LTS 桌面运行时框架)；
-       - Microsoft Edge WebView2 Runtime (Evergreen 独立常青渲染运行时)。
-    5. 统一复用仓内 _aria2.ps1 高并发切片下载引擎，具备终态确定性二次校验与 Fail-Fast 硬阻断保障。
-    6. 底层共享依赖禁止自动化卸载，遵循安全阻断与人工待办交付规范。
-
+    负责 D 盘目录规范、Scoop 引擎自举与核心工具链（git/7zip/aria2/pwsh）、Git 通用偏好、
+    7-Zip HKCU 极简外壳集成及 VC++/.NET 10/WebView2 运行库（Microsoft 验签与限时安装）。
+    Check 只读；Uninstall 安全阻断并经 HumanHandoff 交付人工处理指引。
 .PARAMETER Action
-    指定生命周期操作模式，可选值:
-    - Sync      : 增量补齐缺失的基础底座与运行库 (默认，缺失则装，已就绪则零写入)
-    - Check     : 只查不改体检巡检 (零写入)
-    - Uninstall : 安全保护阻断 (底层共享依赖禁止自动化卸载)
-
-.PARAMETER Yes
-    免交互全量确认放行开关。跳过审查门禁交互，直接执行流水线。
-
-.EXAMPLE
-    # 只查不改体检巡检
-    pwsh -File .\desktop\apps\runtimes\runtimes.ps1 -Action Check
-
-    # 交互式检查并增量补齐运行库与底座
-    pwsh -File .\desktop\apps\runtimes\runtimes.ps1
-
-    # 无交互一键全量对齐
-    pwsh -File .\desktop\apps\runtimes\runtimes.ps1 -Yes
+    操作模式：Sync（默认）、Check、Uninstall。
 #>
 
 [CmdletBinding()]
 param(
     [ValidateSet("Sync", "Check", "Uninstall")]
-    [string]$Action = "Sync",
-
-    [switch]$Yes
+    [string]$Action = "Sync"
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,28 +22,23 @@ $ProgressPreference = "SilentlyContinue"
 # ==============================================================================
 # 1. 运行时环境硬门禁与权限安全防御
 # ==============================================================================
-if ($PSVersionTable.PSVersion.Major -lt 7) {
-    throw "【版本错误】本脚本已全面转向 PowerShell 7+ (pwsh)，不兼容旧版 Windows PowerShell 5.1。请使用 'pwsh' 执行本脚本。"
-}
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(544)
 if (-not $isAdmin -and $Action -ne "Check") {
     throw "【权限错误】系统底层基础运行库与应用底座补齐需管理员特权，请在提升的 pwsh 会话中重新执行！"
 }
 
-$currentUser = [Environment]::UserName
-$rawConsoleUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-$consoleUser = if ($rawConsoleUser) { ($rawConsoleUser -replace '.*\\') } else { $currentUser }
-if (-not $consoleUser) { $consoleUser = $currentUser }
-
-if ($currentUser -ne $consoleUser -and $Action -ne "Check") {
-    throw "【跨账号提权阻断】检测到终端运行身份 [$currentUser] 与当前桌面登录用户 [$consoleUser] 不一致！请直接在 [$consoleUser] 桌面会话中以管理员身份运行。"
+if ($Action -ne "Check") {
+    $desktopUser = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ([string]::IsNullOrWhiteSpace($desktopUser) -or $desktopUser -ine $currentUser) {
+        throw "【跨账号提权阻断】当前终端运行身份 [$currentUser] 与桌面登录用户 [$desktopUser] 不一致或桌面会话身份无法确认；请直接在桌面登录用户会话中以管理员身份运行。"
+    }
 }
 
 # ==============================================================================
 # 2. 核心辅助函数与探测算子
 # ==============================================================================
-$AppId   = "runtimes"
 $AppName = "系统基础运行库与应用底座 (Scoop / VC++ / .NET / WebView2 / Git 通用配置 / 7-Zip 极简集成)"
 
 $GitBaselineConfigs = [ordered]@{
@@ -129,27 +94,21 @@ function Get-GitGlobalConfigStatus {
         }
     }
 
-    $global:LASTEXITCODE = $null
-    $rawLines = & $GitExe config --global --list 2>$null
-
-    $currentMap = @{}
-    if ($rawLines) {
-        foreach ($line in $rawLines) {
-            $eqIdx = $line.IndexOf('=')
-            if ($eqIdx -gt 0) {
-                $k = $line.Substring(0, $eqIdx).Trim().ToLowerInvariant()
-                $v = $line.Substring($eqIdx + 1).Trim()
-                $currentMap[$k] = $v
-            }
-        }
-    }
-
     $mismatches = [System.Collections.Generic.List[string]]::new()
     foreach ($k in $GitBaselineConfigs.Keys) {
-        $normK = $k.ToLowerInvariant()
+        $global:LASTEXITCODE = $null
+        $rawVal = & $GitExe config --global --get-all $k 2>$null
+        $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+        if ($exitCode -eq 1) {
+            $mismatches.Add($k)
+            continue
+        }
+        if ($exitCode -ne 0) {
+            throw "无法读取 Git 全局配置 ($k, ExitCode: $exitCode)，请先排查现有 ~/.gitconfig 语法或文件权限。"
+        }
+        $values = @($rawVal | Where-Object { $null -ne $_ })
         $expected = $GitBaselineConfigs[$k]
-        $actual = $currentMap[$normK]
-        if (-not ($actual -ieq $expected)) {
+        if ($values.Count -ne 1 -or -not ([string]$values[0]).Trim().Equals($expected, [System.StringComparison]::OrdinalIgnoreCase)) {
             $mismatches.Add($k)
         }
     }
@@ -452,34 +411,41 @@ function Install-ScoopFoundation {
     [Environment]::SetEnvironmentVariable('SCOOP', $scoopPath, 'User')
     $env:SCOOP = $scoopPath
 
-    $global:LASTEXITCODE = 0
+    $global:LASTEXITCODE = $null
     $installer = Invoke-RestMethod -Uri 'https://get.scoop.sh'
     if ($IsAdmin) {
         Invoke-Expression "& { $installer } -RunAsAdmin -ScoopDir `"$scoopPath`""
     } else {
         Invoke-Expression "& { $installer } -ScoopDir `"$scoopPath`""
     }
-    if ($LASTEXITCODE -ne 0) { throw "Scoop 安装失败，退出码 $LASTEXITCODE。" }
+    $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+    if ($null -ne $exitCode -and $exitCode -ne 0) { throw "Scoop 安装失败，退出码 $exitCode。" }
 
     $scoop = Join-Path $scoopPath 'shims\scoop.ps1'
     if (-not (Test-Path -LiteralPath $scoop -PathType Leaf)) { throw 'Scoop 安装后未找到入口。' }
 
+    $global:LASTEXITCODE = $null
     & $scoop install git 7zip aria2 pwsh
-    if ($LASTEXITCODE -ne 0) { throw "核心工具安装失败，退出码 $LASTEXITCODE。" }
+    $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+    if ($exitCode -ne 0) { throw "核心工具安装失败，退出码 $exitCode。" }
 
-    & $scoop config aria2-enabled true
-    if ($LASTEXITCODE -ne 0) { throw "aria2-enabled 配置失败，退出码 $LASTEXITCODE。" }
-    & $scoop config aria2-warning-enabled false
-    if ($LASTEXITCODE -ne 0) { throw "aria2-warning-enabled 配置失败，退出码 $LASTEXITCODE。" }
-    & $scoop config aria2-max-connection-per-server 16
-    if ($LASTEXITCODE -ne 0) { throw "aria2-max-connection-per-server 配置失败，退出码 $LASTEXITCODE。" }
-    & $scoop config aria2-split 16
-    if ($LASTEXITCODE -ne 0) { throw "aria2-split 配置失败，退出码 $LASTEXITCODE。" }
-    & $scoop config aria2-min-split-size 1M
-    if ($LASTEXITCODE -ne 0) { throw "aria2-min-split-size 配置失败，退出码 $LASTEXITCODE。" }
+    foreach ($cfgPair in @(
+        @('aria2-enabled', 'true'),
+        @('aria2-warning-enabled', 'false'),
+        @('aria2-max-connection-per-server', '16'),
+        @('aria2-split', '16'),
+        @('aria2-min-split-size', '1M')
+    )) {
+        $global:LASTEXITCODE = $null
+        & $scoop config $cfgPair[0] $cfgPair[1]
+        $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+        if ($exitCode -ne 0) { throw "$($cfgPair[0]) 配置失败，退出码 $exitCode。" }
+    }
 
+    $global:LASTEXITCODE = $null
     & $scoop bucket add extras
-    if ($LASTEXITCODE -ne 0) { throw "extras bucket 添加失败，退出码 $LASTEXITCODE。" }
+    $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+    if ($exitCode -ne 0) { throw "extras bucket 添加失败，退出码 $exitCode。" }
 }
 
 function Get-RuntimeInventory {
@@ -493,37 +459,62 @@ function Get-RuntimeInventory {
     $scoopEntry = Join-Path $scoopRoot "shims\scoop.ps1"
     $scoopInstalled = Test-Path -LiteralPath $scoopEntry -PathType Leaf
 
-    $requiredTools = [string[]]@('git', '7zip', 'aria2', 'pwsh')
+    $requiredTools = [ordered]@{
+        'git'   = @('shims\git.exe', 'apps\git\current\cmd\git.exe')
+        '7zip'  = @('apps\7zip\current\7z.exe', 'shims\7z.exe')
+        'aria2' = @('shims\aria2c.exe', 'apps\aria2\current\aria2c.exe')
+        'pwsh'  = @('shims\pwsh.exe', 'apps\pwsh\current\pwsh.exe')
+    }
     $missingTools = [System.Collections.Generic.List[string]]::new()
     if ($scoopInstalled) {
-        foreach ($tool in $requiredTools) {
-            $toolDir = Join-Path $scoopRoot "apps\$tool"
-            if (-not (Test-Path -LiteralPath $toolDir -PathType Container)) {
+        foreach ($tool in $requiredTools.Keys) {
+            $hasExe = $false
+            foreach ($rel in $requiredTools[$tool]) {
+                if (Test-Path -LiteralPath (Join-Path $scoopRoot $rel) -PathType Leaf) {
+                    $hasExe = $true
+                    break
+                }
+            }
+            if (-not $hasExe) {
                 $missingTools.Add($tool)
             }
         }
     } else {
-        $missingTools.AddRange($requiredTools)
+        foreach ($tool in $requiredTools.Keys) { $missingTools.Add($tool) }
     }
 
-    $extrasDir = Join-Path $scoopRoot "buckets\extras"
+    $extrasRoot = Join-Path $scoopRoot "buckets\extras"
+    $extrasDir = Join-Path $extrasRoot "bucket"
     $extrasInstalled = Test-Path -LiteralPath $extrasDir -PathType Container
+    if ($extrasInstalled) {
+        $extrasGitExe = @((Join-Path $scoopRoot 'shims\git.exe'), (Join-Path $scoopRoot 'apps\git\current\cmd\git.exe')) |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if ($extrasGitExe) {
+            $global:LASTEXITCODE = $null
+            $origin = @(& $extrasGitExe -C $extrasRoot config --get remote.origin.url)
+            $gitExit = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+            if ($gitExit -ne 0 -or $origin.Count -ne 1 -or
+                $origin[0].Trim() -notin @('https://github.com/ScoopInstaller/Extras', 'https://github.com/ScoopInstaller/Extras.git')) {
+                throw "Scoop extras bucket 来源非官方地址或无法校验 (origin: $($origin -join ', '))；未换源，请核查 $extrasRoot 后重试。"
+            }
+        }
+    }
 
     $scoopConfigFile = Join-Path $HOME ".config\scoop\config.json"
     $aria2ConfigAligned = $false
     if (Test-Path -LiteralPath $scoopConfigFile -PathType Leaf) {
         try {
-            $json = Get-Content -LiteralPath $scoopConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json
-            $aria2Enabled = [bool]$json.'aria2-enabled'
-            $aria2Warning = [bool]$json.'aria2-warning-enabled'
+            $json = Get-Content -LiteralPath $scoopConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $aria2Enabled = ($json.'aria2-enabled' -is [bool] -and $json.'aria2-enabled')
+            $aria2WarningOff = ($json.'aria2-warning-enabled' -is [bool] -and (-not $json.'aria2-warning-enabled'))
             $aria2MaxConn = [string]$json.'aria2-max-connection-per-server'
             $aria2Split   = [string]$json.'aria2-split'
             $aria2MinSize = [string]$json.'aria2-min-split-size'
-            if ($aria2Enabled -and (-not $aria2Warning) -and $aria2MaxConn -eq "16" -and $aria2Split -eq "16" -and $aria2MinSize -eq "1M") {
+            if ($aria2Enabled -and $aria2WarningOff -and $aria2MaxConn -eq "16" -and $aria2Split -eq "16" -and $aria2MinSize -eq "1M") {
                 $aria2ConfigAligned = $true
             }
         } catch {
-            $aria2ConfigAligned = $false
+            throw "读取或解析 Scoop 配置文件 [$scoopConfigFile] 失败: $($_.Exception.Message)"
         }
     }
 
@@ -647,24 +638,23 @@ function Get-RuntimeInventory {
         Impact      = "为现代 C# / WPF / WinForms 桌面客户端提供高性能托管运行环境"
     }
 
-    # 2.4 查询 Microsoft Edge WebView2 Runtime
+    # 2.4 查询 Microsoft Edge WebView2 Runtime (与 components.ps1 保持同一严格口径：有效注册版本且核心运行文件存在)
     $wv2Installed = $false
     $wv2Ver = "未安装"
-    $wv2Key = (Get-ItemProperty -Path "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" -Name "pv" -ErrorAction SilentlyContinue).pv
-    if (-not $wv2Key) {
-        $wv2Key = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" -Name "pv" -ErrorAction SilentlyContinue).pv
-    }
-    if ($wv2Key -and $wv2Key -ne "0.0.0.0") {
-        $wv2Installed = $true
-        $wv2Ver = $wv2Key
-    } else {
-        $wv2Dir = "C:\Program Files (x86)\Microsoft\EdgeWebView\Application"
-        if (Test-Path -LiteralPath $wv2Dir -PathType Container) {
-            $sub = Get-ChildItem -Path $wv2Dir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+\.' } | Sort-Object Name -Descending | Select-Object -First 1
-            if ($sub) {
-                $wv2Installed = $true
-                $wv2Ver = $sub.Name
-            }
+    $wv2ClientId = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    foreach ($wv2Loc in @(
+        @{ Key = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$wv2ClientId"; Root = ${env:ProgramFiles(x86)} },
+        @{ Key = "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$wv2ClientId"; Root = $env:LOCALAPPDATA }
+    )) {
+        if (-not (Test-Path -LiteralPath $wv2Loc.Key)) { continue }
+        $pvRaw = (Get-ItemProperty -LiteralPath $wv2Loc.Key -ErrorAction Stop).pv
+        $parsedVer = $null
+        if (-not [version]::TryParse([string]$pvRaw, [ref]$parsedVer) -or $parsedVer -le [version]'0.0.0.0') { continue }
+        $wv2Exe = Join-Path $wv2Loc.Root "Microsoft\EdgeWebView\Application\$pvRaw\msedgewebview2.exe"
+        if (Test-Path -LiteralPath $wv2Exe -PathType Leaf) {
+            $wv2Installed = $true
+            $wv2Ver = [string]$pvRaw
+            break
         }
     }
     $inventory["wv2"] = [PSCustomObject]@{
@@ -675,6 +665,7 @@ function Get-RuntimeInventory {
         Version     = $wv2Ver
         Url         = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
         FileName    = "MicrosoftEdgeWebview2Setup.exe"
+        MinBytes    = 524288
         InstallArgs = @("/silent", "/install")
         ExitCodes   = @(0)
         Purpose     = "装配独立常青版 Chromium 渲染运行时底座"
@@ -699,7 +690,7 @@ if ($Action -eq "Uninstall") {
 # ==============================================================================
 Write-Host "`n====================================================================" -ForegroundColor Cyan
 Write-Host "  应用生命周期管理与基线巡检: $AppName (pwsh 7+)" -ForegroundColor Cyan
-Write-Host ("  操作意图: {0} | 授权放行: {1}" -f $Action, ($Yes ? "自动放行 (-Yes)" : "交互审查")) -ForegroundColor DarkGray
+Write-Host ("  操作意图: {0} | 授权方式: 交互审查" -f $Action) -ForegroundColor DarkGray
 Write-Host "====================================================================" -ForegroundColor Cyan
 
 $inv = Get-RuntimeInventory
@@ -709,7 +700,7 @@ $DiffList   = [System.Collections.Generic.List[PSCustomObject]]::new()
 foreach ($key in $inv.Keys) {
     $item = $inv[$key]
     $AuditBoard.Add([PSCustomObject]@{
-        状态     = if ($item.Installed) { " ✔" } else { " ▲" }
+        状态     = if ($item.Installed) { " ✓" } else { " ◊" }
         模块     = $item.Module
         属性     = $item.Name
         实机     = if ($item.Installed) { "已就绪 ($($item.Version))" } else { $item.Version }
@@ -721,48 +712,44 @@ foreach ($key in $inv.Keys) {
     }
 }
 
-if (-not $Yes) {
-    Write-Host "`n▶ [巡检看板] 系统底层运行库与应用底座基线审计清单:" -ForegroundColor Cyan
-    $AuditBoard | Select-Object 状态, 模块, 属性, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
-}
+Write-Host "`n↦ [巡检看板] 系统底层运行库与应用底座基线审计清单:" -ForegroundColor Cyan
+$AuditBoard | Select-Object 状态, 模块, 属性, 实机, 基线 | Format-Table -AutoSize | Out-String | Write-Host
 
 # 检查模式立即安全退出
 if ($Action -eq "Check") {
     if ($DiffList.Count -eq 0) {
-        Write-Host "✔ [状态合规] 系统基础底座与核心运行库均已完整就绪，无需补齐。`n" -ForegroundColor Green
+        Write-Host "✓ [状态合规] 系统基础底座与核心运行库均已完整就绪，无需补齐。`n" -ForegroundColor Green
     } else {
-        Write-Host ("▲ 共发现 {0} 项基础组件偏离/缺失。执行默认模式 (-Action Sync) 即可自动补齐。`n" -f $DiffList.Count) -ForegroundColor Yellow
+        Write-Host ("◊ 共发现 {0} 项基础组件偏离/缺失。执行默认模式 (-Action Sync) 即可自动补齐。`n" -f $DiffList.Count) -ForegroundColor Yellow
     }
     return
 }
 
 if ($DiffList.Count -eq 0) {
-    Write-Host "✔ [状态合规] 系统基础底座与核心运行库均已在机就绪，无需安装补齐。`n" -ForegroundColor Green
+    Write-Host "✓ [状态合规] 系统基础底座与核心运行库均已在机就绪，无需安装补齐。`n" -ForegroundColor Green
     return
 }
 
 # ==============================================================================
 # 5. 阶段 2: 审查门禁 (Gate - Shift-Left: 目的与影响结构化直出)
 # ==============================================================================
-if (-not $Yes) {
-    Write-Host "`n▶ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
-    Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
-    $idx = 1
-    foreach ($m in $DiffList) {
-        Write-Host ("`n   [{0}] {1}" -f $idx, $m.Name) -ForegroundColor Yellow
-        Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: 已就绪" -f $m.Version) -ForegroundColor DarkGray
-        Write-Host ("       - [目的] {0}" -f $m.Purpose) -ForegroundColor White
-        Write-Host ("       - [影响] {0}" -f $m.Impact) -ForegroundColor Gray
-        $idx++
-    }
-    $gateChoice = (Read-Host "`n确认对齐上述基础底座与运行库组件? [Y] 确认执行 / [Q] 退出 (默认 Y)").Trim()
-    if ($gateChoice -notin @('', 'Y', 'y', 'YES', 'yes', 'Q', 'q', 'QUIT', 'quit', 'N', 'n', 'NO', 'no')) {
-        throw '无效授权输入；未执行本模块写入。'
-    }
-    if ($gateChoice -match '^(q|quit|n|no)$') {
-        Write-Host "[-] 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
-        return
-    }
+Write-Host "`n↦ [改动意图与技术边界审查 (Gate)]" -ForegroundColor Cyan
+Write-Host "   本次即将对齐以下偏离项，请逐项评估改动 [目的] 与 [影响]:" -ForegroundColor Gray
+$idx = 1
+foreach ($m in $DiffList) {
+    Write-Host ("`n   [{0}] {1}" -f $idx, $m.Name) -ForegroundColor Yellow
+    Write-Host ("       - 当前实机值: {0}  ==>  期望基线值: 已就绪" -f $m.Version) -ForegroundColor DarkGray
+    Write-Host ("       - [目的] {0}" -f $m.Purpose) -ForegroundColor White
+    Write-Host ("       - [影响] {0}" -f $m.Impact) -ForegroundColor Gray
+    $idx++
+}
+$gateChoice = (Read-Host "`n确认对齐上述基础底座与运行库组件? [Y] 确认执行 / [Q] 退出 (默认 Y)").Trim()
+if ($gateChoice -notin @('', 'Y', 'y', 'YES', 'yes', 'Q', 'q', 'QUIT', 'quit', 'N', 'n', 'NO', 'no')) {
+    throw '无效授权输入；未执行本模块写入。'
+}
+if ($gateChoice -match '^(q|quit|n|no)$') {
+    Write-Host "∅ 用户取消操作，安全退出。`n" -ForegroundColor DarkGray
+    return
 }
 
 # ==============================================================================
@@ -773,7 +760,7 @@ $failures = [System.Collections.Generic.List[string]]::new()
 # 6.1 首先对齐 Scoop 包管理器与核心工具链（保障后续 aria2 并发下载引擎就绪）
 $scoopItem = $DiffList | Where-Object { $_.Key -eq "scoop" } | Select-Object -First 1
 if ($scoopItem) {
-    Write-Host "`n▶ 正在对齐底座: $($scoopItem.Name)..." -ForegroundColor Cyan
+    Write-Host "`n↦ 正在对齐底座: $($scoopItem.Name)..." -ForegroundColor Cyan
     try {
         $scoopRoot = $scoopItem.ScoopRoot
 
@@ -784,9 +771,11 @@ if ($scoopItem) {
             if ($scoopItem.MissingTools.Count -gt 0) {
                 foreach ($tool in $scoopItem.MissingTools) {
                     Write-Host "   - 正在通过 Scoop 安装核心基础工具: $tool..." -ForegroundColor Gray
+                    $global:LASTEXITCODE = $null
                     & $scoopItem.ScoopEntry install $tool
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "Scoop 基础工具安装失败: $tool (ExitCode: $LASTEXITCODE)"
+                    $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+                    if ($exitCode -ne 0) {
+                        throw "Scoop 基础工具安装失败: $tool (ExitCode: $exitCode)"
                     }
                 }
             }
@@ -794,24 +783,28 @@ if ($scoopItem) {
             # 补齐 aria2 参数
             if (-not $scoopItem.Aria2ConfigAligned) {
                 Write-Host "   - 正在配置 Scoop aria2 高性能切片下载参数..." -ForegroundColor Gray
-                & $scoopItem.ScoopEntry config aria2-enabled true
-                if ($LASTEXITCODE -ne 0) { throw "aria2-enabled 配置失败" }
-                & $scoopItem.ScoopEntry config aria2-warning-enabled false
-                if ($LASTEXITCODE -ne 0) { throw "aria2-warning-enabled 配置失败" }
-                & $scoopItem.ScoopEntry config aria2-max-connection-per-server 16
-                if ($LASTEXITCODE -ne 0) { throw "aria2-max-connection-per-server 配置失败" }
-                & $scoopItem.ScoopEntry config aria2-split 16
-                if ($LASTEXITCODE -ne 0) { throw "aria2-split 配置失败" }
-                & $scoopItem.ScoopEntry config aria2-min-split-size 1M
-                if ($LASTEXITCODE -ne 0) { throw "aria2-min-split-size 配置失败" }
+                foreach ($cfgPair in @(
+                    @('aria2-enabled', 'true'),
+                    @('aria2-warning-enabled', 'false'),
+                    @('aria2-max-connection-per-server', '16'),
+                    @('aria2-split', '16'),
+                    @('aria2-min-split-size', '1M')
+                )) {
+                    $global:LASTEXITCODE = $null
+                    & $scoopItem.ScoopEntry config $cfgPair[0] $cfgPair[1]
+                    $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+                    if ($exitCode -ne 0) { throw "$($cfgPair[0]) 配置失败 (ExitCode: $exitCode)" }
+                }
             }
 
             # 补齐 extras bucket
             if (-not $scoopItem.ExtrasInstalled) {
                 Write-Host "   - 正在添加 Scoop 官方 extras bucket..." -ForegroundColor Gray
+                $global:LASTEXITCODE = $null
                 & $scoopItem.ScoopEntry bucket add extras
-                if ($LASTEXITCODE -ne 0) {
-                    throw "extras bucket 添加失败 (ExitCode: $LASTEXITCODE)"
+                $exitCode = if ($null -ne $global:LASTEXITCODE) { $global:LASTEXITCODE } else { $LASTEXITCODE }
+                if ($exitCode -ne 0) {
+                    throw "extras bucket 添加失败 (ExitCode: $exitCode)"
                 }
             }
         }
@@ -822,9 +815,9 @@ if ($scoopItem) {
             $env:PATH = "$shimDir;$env:PATH"
         }
 
-        Write-Host "   ✔ Scoop 包管理器与核心基础底座对齐成功" -ForegroundColor Green
+        Write-Host "   ✓ Scoop 包管理器与核心基础底座对齐成功" -ForegroundColor Green
     } catch {
-        Write-Host "   ✘ Scoop 底座对齐失败: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "   ✗ Scoop 底座对齐失败: $($_.Exception.Message)" -ForegroundColor Red
         $failures.Add("Scoop 底座 ($($_.Exception.Message))")
         throw "Scoop 底座对齐失败，阻断后续运行库下载；错误: $($_.Exception.Message)"
     }
@@ -833,7 +826,7 @@ if ($scoopItem) {
 # 6.2 对齐 Git 全局基础偏好规范配置 (LF / UTF-8 / main / remote)
 $gitItem = $DiffList | Where-Object { $_.Key -eq "git" } | Select-Object -First 1
 if ($gitItem) {
-    Write-Host "`n▶ 正在对齐配置: $($gitItem.Name)..." -ForegroundColor Cyan
+    Write-Host "`n↦ 正在对齐配置: $($gitItem.Name)..." -ForegroundColor Cyan
     try {
         $targetScoopRoot = if ($inv -and $inv["scoop"]) { $inv["scoop"].ScoopRoot } else { $scoopRoot }
         $targetGitExe = if ($gitItem.GitExe -and (Test-Path -LiteralPath $gitItem.GitExe -PathType Leaf)) {
@@ -857,9 +850,9 @@ if ($gitItem) {
             }
         }
 
-        Write-Host "   ✔ Git 全局基础偏好规范对齐成功 ($($gitItem.MismatchedKeys.Count) 项)" -ForegroundColor Green
+        Write-Host "   ✓ Git 全局基础偏好规范对齐成功 ($($gitItem.MismatchedKeys.Count) 项)" -ForegroundColor Green
     } catch {
-        Write-Host "   ✘ Git 全局配置对齐失败: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "   ✗ Git 全局配置对齐失败: $($_.Exception.Message)" -ForegroundColor Red
         $failures.Add("Git 全局配置 ($($_.Exception.Message))")
     }
 }
@@ -867,13 +860,13 @@ if ($gitItem) {
 # 6.3 对齐 7-Zip 极简外壳集成与核心格式关联
 $sevenZipItem = $DiffList | Where-Object { $_.Key -eq "7zip" } | Select-Object -First 1
 if ($sevenZipItem) {
-    Write-Host "`n▶ 正在对齐集成: $($sevenZipItem.Name)..." -ForegroundColor Cyan
+    Write-Host "`n↦ 正在对齐集成: $($sevenZipItem.Name)..." -ForegroundColor Cyan
     try {
         $targetScoopRoot = if ($inv -and $inv["scoop"]) { $inv["scoop"].ScoopRoot } else { $scoopRoot }
         Set-SevenZipIntegration -ScoopRoot $targetScoopRoot
-        Write-Host "   ✔ 7-Zip 极简外壳集成与文件关联对齐成功并完成回读校验" -ForegroundColor Green
+        Write-Host "   ✓ 7-Zip 极简外壳集成与文件关联对齐成功并完成回读校验" -ForegroundColor Green
     } catch {
-        Write-Host "   ✘ 7-Zip 外壳集成对齐失败: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "   ✗ 7-Zip 外壳集成对齐失败: $($_.Exception.Message)" -ForegroundColor Red
         $failures.Add("7-Zip 外壳集成 ($($_.Exception.Message))")
     }
 }
@@ -881,36 +874,50 @@ if ($sevenZipItem) {
 # 6.4 依序下载并安装底层运行库 (VC++ x64/x86, .NET 10, WebView2)
 $runtimeItems = @($DiffList | Where-Object { $_.Key -notin @("scoop", "git", "7zip") })
 foreach ($m in $runtimeItems) {
-    Write-Host "`n▶ 正在对齐运行库: $($m.Name)..." -ForegroundColor Cyan
+    Write-Host "`n↦ 正在对齐运行库: $($m.Name)..." -ForegroundColor Cyan
     $tempFile = Join-Path $env:TEMP $m.FileName
+    $proc = $null
     try {
         if (Test-Path -LiteralPath $tempFile) {
-            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $tempFile -Force -ErrorAction Stop
         }
 
-        # 1. 通过 _aria2.ps1 高并发下载官方安装包
-        Invoke-DownloadFile -Url $m.Url -OutFile $tempFile -Description $m.Name -TimeoutSec 300
+        # 1. 通过 _aria2.ps1 高并发下载官方安装包并校验体积与微软数字签名
+        $minBytes = if ($m.PSObject.Properties['MinBytes'] -and $m.MinBytes) { [long]$m.MinBytes } else { 1048576 }
+        Invoke-DownloadFile -Url $m.Url -OutFile $tempFile -Description $m.Name -MinBytes $minBytes -TimeoutSec 300
 
-        # 2. 调用原厂安装器静默安装
+        $sig = Get-AuthenticodeSignature -LiteralPath $tempFile -ErrorAction Stop
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(?:^|,\s*)CN=Microsoft Corporation(?:,|$)') {
+            throw "运行库安装器 Microsoft Authenticode 签名校验失败: $($sig.Status) / $($sig.SignerCertificate.Subject)"
+        }
+
+        # 2. 调用原厂安装器静默安装 (限时 600 秒，超时不强杀子进程)
         Write-Host "   - 正在执行原厂静默安装..." -ForegroundColor Gray
-        $proc = Start-Process -FilePath $tempFile -ArgumentList $m.InstallArgs -Wait -PassThru -ErrorAction Stop
+        $proc = Start-Process -FilePath $tempFile -ArgumentList $m.InstallArgs -PassThru -ErrorAction Stop
+        if ($null -eq $proc) {
+            throw "无法启动原厂安装器进程: $tempFile"
+        }
+        if (-not $proc.WaitForExit(600000)) {
+            throw "原厂安装器运行超过 600 秒尚未退出；请等待其结束后重新巡检。"
+        }
 
         # 3. 校验退出码
-        if ($null -eq $proc -or $proc.ExitCode -notin $m.ExitCodes) {
-            $exitCodeStr = if ($null -ne $proc) { [string]$proc.ExitCode } else { "未知" }
-            throw "原厂安装器返回异常退出码: $exitCodeStr (预期: $($m.ExitCodes -join ', '))"
+        if ($proc.ExitCode -notin $m.ExitCodes) {
+            throw "原厂安装器返回异常退出码: $($proc.ExitCode) (预期: $($m.ExitCodes -join ', '))"
         }
 
-        Write-Host "   ✔ $($m.Name) 对齐成功 (ExitCode: $($proc.ExitCode))" -ForegroundColor Green
+        Write-Host "   ✓ $($m.Name) 对齐成功 (ExitCode: $($proc.ExitCode))" -ForegroundColor Green
         if ($proc.ExitCode -eq 3010) {
             Write-Information -Tags HumanHandoff -InformationAction Continue -MessageData "$($m.Name) 安装已完成，但系统提示需要重启以使运行库完全生效。"
         }
     } catch {
-        Write-Host "   ✘ $($m.Name) 对齐失败: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "   ✗ $($m.Name) 对齐失败: $($_.Exception.Message)" -ForegroundColor Red
         $failures.Add("$($m.Name) ($($_.Exception.Message))")
     } finally {
+        if ($null -ne $proc) { $proc.Dispose() }
         if (Test-Path -LiteralPath $tempFile) {
-            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+            try { Remove-Item -LiteralPath $tempFile -Force -ErrorAction Stop }
+            catch { Write-Warning "清理临时安装器失败 [$tempFile]: $($_.Exception.Message)" }
         }
     }
 }
@@ -926,18 +933,17 @@ foreach ($k in $afterInv.Keys) {
     }
 }
 
-Write-Host "`n====================================================================" -ForegroundColor Green
-Write-Host "  ✔ [$AppName] 环境基线对齐检查完毕！" -ForegroundColor Green
-Write-Host "====================================================================" -ForegroundColor Green
-
 if ($failures.Count -gt 0) {
     throw "基础组件部署存在失败项：$($failures -join '; ')；请检查网络或环境配置。"
 }
 
 if ($stillMissing.Count -gt 0) {
     throw "基础底座补齐后仍有以下组件未就绪: $($stillMissing -join ', ')。请检查依赖环境或重新对齐。"
-} else {
-    Write-Host "✔ 全部基础运行库与 Scoop 应用底座均已安装就绪。`n" -ForegroundColor Green
 }
+
+Write-Host "`n====================================================================" -ForegroundColor Green
+Write-Host "  ✓ [$AppName] 环境基线对齐检查完毕！" -ForegroundColor Green
+Write-Host "====================================================================" -ForegroundColor Green
+Write-Host "✓ 全部基础运行库与 Scoop 应用底座均已安装就绪。`n" -ForegroundColor Green
 
 return
