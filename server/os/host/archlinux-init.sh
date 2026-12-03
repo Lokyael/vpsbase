@@ -155,6 +155,9 @@ collect_host_init_plan() {
 
     collect_hostname_plan "$tty_fd" || rc=$?
     if (( rc == 0 )); then
+        collect_mirror_plan "$tty_fd" || rc=$?
+    fi
+    if (( rc == 0 )); then
         collect_swap_plan "$tty_fd" || rc=$?
     fi
     if (( rc == 0 )); then
@@ -171,8 +174,10 @@ collect_host_init_plan() {
     else
         printf '  1) 主机名: %s（保持当前）\n' "$PLAN_HOSTNAME"
     fi
-    printf '  2) 内存/Swap: %s\n' "$PLAN_SWAP_DESC"
-    printf '  3) 可选扩展与工具链: %s\n' "$PLAN_OPTIONAL_DESC"
+    printf '  2) Pacman 镜像源: %s\n' "$PLAN_MIRROR_DESC"
+    [[ -z "$PLAN_MIRROR_WARNINGS" ]] || printf '     ◊ %s\n' "$PLAN_MIRROR_WARNINGS"
+    printf '  3) 内存/Swap: %s\n' "$PLAN_SWAP_DESC"
+    printf '  4) 可选扩展与工具链: %s\n' "$PLAN_OPTIONAL_DESC"
     printf '================================================\n'
 
     local confirm=""
@@ -281,8 +286,9 @@ run_host_init() {
         printf '  ∅ 保持当前主机名: %s\n' "$new_host"
     fi
 
-    # 3. 官方密钥环与基础包更新
-    printf '↦ [3/8] 初始化官方密钥环并更新基础系统包...\n'
+    # 3. 镜像源配置、官方密钥环与基础包更新
+    printf '↦ [3/8] 配置镜像源、初始化官方密钥环并更新基础系统包...\n'
+    apply_mirror_plan "$HOST_DEFAULT_MANAGED_TAG"
     run_package_init
 
     # 4. 本地化与时区

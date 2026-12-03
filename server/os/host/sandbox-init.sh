@@ -39,7 +39,6 @@ ensure_sandbox_assets() {
 
 TARGET_USER=""
 GRANT_NOPASSWD=1
-MIRROR_URL=""
 WITH_HERDR="${WITH_HERDR:-0}"
 declare -a EXTRA_PKGS=()
 declare -a RESOLVED_ALLOW_V4=()
@@ -199,26 +198,6 @@ prompt_yes_no() {
     done
 }
 
-collect_mirror_plan() {
-    local tty_fd="$1" raw=""
-    while true; do
-        if ! read -r -u "$tty_fd" -p 'Pacman 镜像源 URL（须含 $repo 与 $arch，直接回车保持当前 mirrorlist）: ' raw; then
-            printf '\n✗ 未读取到镜像源输入，停止装配\n' >&2
-            return 1
-        fi
-        raw=$(trim_ws "$raw")
-        if [[ -z "$raw" ]]; then
-            MIRROR_URL=""
-            return 0
-        fi
-        if [[ "$raw" == *'$repo'* && "$raw" == *'$arch'* ]]; then
-            MIRROR_URL="$raw"
-            return 0
-        fi
-        printf '  ◊ 镜像 URL 必须包含 $repo 与 $arch 占位符: %s\n' "$raw" >&2
-    done
-}
-
 collect_pkgs_plan() {
     local tty_fd="$1" raw="" token bad=0
     local -a tokens=() parsed=()
@@ -252,7 +231,7 @@ collect_allowlist_plan() {
     local -A seen=()
     current_ip=$(extract_ssh_client_ipv4 2>/dev/null || true)
     if [[ -n "$current_ip" ]]; then
-        prompt="SSH 源 IPv4 白名单（已自动纳入当前客户端 ${current_ip}；可输入追加 IPv4/CIDR，回车仅用当前 IP）: "
+        prompt="SSH 源 IPv4 白名单（已自动纳入当前客户端 ${current_ip}；可输入追加 IPv4/CIDR，空格或逗号分隔，回车仅用当前 IP）: "
     else
         prompt="SSH 源 IPv4 白名单（未检测到 SSH 来源 IP，请至少输入一个 IPv4/CIDR，空格或逗号分隔）: "
     fi
@@ -316,7 +295,8 @@ collect_sandbox_plan() {
 
     printf '\n================ 沙盒装配摘要 ================\n'
     printf '  1) 复用运维用户: %s（NOPASSWD sudo: %s）\n' "$TARGET_USER" "$( (( GRANT_NOPASSWD )) && echo "是" || echo "否（沿用 wheel 密码验证）" )"
-    printf '  2) Pacman 镜像源: %s\n' "${MIRROR_URL:-保持当前 mirrorlist}"
+    printf '  2) Pacman 镜像源: %s\n' "$PLAN_MIRROR_DESC"
+    [[ -z "$PLAN_MIRROR_WARNINGS" ]] || printf '     ◊ %s\n' "$PLAN_MIRROR_WARNINGS"
     printf '  3) 内存/Swap: %s\n' "$PLAN_SWAP_DESC"
     printf '  4) 追加软件包: %s\n' "$( (( ${#EXTRA_PKGS[@]} )) && printf '%s' "${EXTRA_PKGS[*]}" || echo "无" )"
     printf '  5) herdr-core (hc): %s\n' "$( (( WITH_HERDR )) && echo "安装并配置 systemd --user 常驻" || echo "跳过" )"
@@ -338,9 +318,10 @@ collect_sandbox_plan() {
 }
 
 detect_ssh_port() {
-    local sshd_ports listen_ports
-    sshd_ports=$(sshd -T 2>/dev/null | awk '$1 == "port" { print $2 }' | sort -u) || fail "无法读取 sshd -T 端口配置"
-    [[ "$(printf '%s\n' "$sshd_ports" | grep -c .)" == 1 ]] || fail "sshd 配置存在多个或零个端口，请先核对 sshd 配置"
+    local sshd_ports listen_ports port_desc
+    sshd_ports=$(sshd -T 2>/dev/null | awk '($1 == "Port" || $1 == "port") && NF == 2 && $2 ~ /^[1-9][0-9]{0,4}$/ && $2 <= 65535 { print $2 }' | sort -u) || fail "无法读取 sshd -T 端口配置"
+    port_desc="${sshd_ports:-无}"
+    [[ -n "$sshd_ports" && "$sshd_ports" != *$'\n'* ]] || fail "sshd 配置存在多个或零个端口（检测到: ${port_desc//$'\n'/, }），请先核对 sshd 配置"
 
     listen_ports=$(ss -4 -H -ltnp 2>/dev/null | awk '
         /sshd/ {
@@ -361,10 +342,7 @@ detect_ssh_port() {
 
 stage_mirror_and_packages() {
     printf '↦ [1] 配置镜像源并安装通用基础软件包...\n'
-    if [[ -n "$MIRROR_URL" ]]; then
-        atomic_write_file /etc/pacman.d/mirrorlist 0644 root:root takeover \
-            "$(printf '%s\nServer = %s' "$SANDBOX_MANAGED_TAG" "$MIRROR_URL")"
-    fi
+    apply_mirror_plan "$SANDBOX_MANAGED_TAG"
 
     if [[ ! -d /etc/pacman.d/gnupg ]]; then
         pacman-key --init

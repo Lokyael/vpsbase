@@ -193,3 +193,229 @@ atomic_write_file() {
     fi
     _aw_run mv -fT -- "$tmp" "$target" || { _aw_run rm -f -- "$tmp" 2>/dev/null || true; return 1; }
 }
+
+HOST_MIRRORLIST_PATH="${HOST_MIRRORLIST_PATH:-/etc/pacman.d/mirrorlist}"
+MIRROR_MAX_LATENCY_MS="${MIRROR_MAX_LATENCY_MS:-500}"
+MIRROR_MIN_SPEED_KIB="${MIRROR_MIN_SPEED_KIB:-1024}"
+MIRROR_STAGE2_TOP="${MIRROR_STAGE2_TOP:-5}"
+MIRROR_TOP_COUNT="${MIRROR_TOP_COUNT:-3}"
+
+PLAN_MIRROR_MODE="${PLAN_MIRROR_MODE:-keep}"
+PLAN_MIRROR_DESC="${PLAN_MIRROR_DESC:-保持当前 mirrorlist}"
+PLAN_MIRROR_WARNINGS="${PLAN_MIRROR_WARNINGS:-}"
+declare -ga PLAN_MIRROR_SERVERS=()
+
+# 内置常用 Arch Linux HTTPS 预设镜像池
+readonly -a HOST_PRESET_MIRRORS=(
+    'https://fastly.mirror.pkgbuild.com/$repo/os/$arch'
+    'https://geo.mirror.pkgbuild.com/$repo/os/$arch'
+    'https://mirror.rackspace.com/archlinux/$repo/os/$arch'
+    'https://mirrors.kernel.org/archlinux/$repo/os/$arch'
+    'https://mirror.fcix.net/archlinux/$repo/os/$arch'
+    'https://mirror.leaseweb.net/archlinux/$repo/os/$arch'
+    'https://mirrors.cloud.tencent.com/archlinux/$repo/os/$arch'
+    'https://mirrors.aliyun.com/archlinux/$repo/os/$arch'
+    'https://repo.huaweicloud.com/archlinux/$repo/os/$arch'
+    'https://mirrors.tuna.tsinghua.edu.cn/archlinux/$repo/os/$arch'
+    'https://mirrors.ustc.edu.cn/archlinux/$repo/os/$arch'
+    'https://mirror.nju.edu.cn/archlinux/$repo/os/$arch'
+    'https://mirrors.bfsu.edu.cn/archlinux/$repo/os/$arch'
+    'https://mirror.sjtu.edu.cn/archlinux/$repo/os/$arch'
+)
+
+read_current_mirrorlist_primary() {
+    local mirror_file="${1:-$HOST_MIRRORLIST_PATH}"
+    [[ -f "$mirror_file" && -r "$mirror_file" && ! -L "$mirror_file" ]] || return 1
+    LC_ALL=C awk '
+        /^[[:space:]]*Server[[:space:]]*=/ {
+            line = $0
+            sub(/^[[:space:]]*Server[[:space:]]*=[[:space:]]*/, "", line)
+            sub(/[[:space:]]*(#.*)?$/, "", line)
+            if (line != "") {
+                if (first == "") first = line
+                count++
+            }
+        }
+        END {
+            if (count == 0) exit 1
+            if (count > 1) printf "%s (共 %d 条启用)\n", first, count
+            else printf "%s\n", first
+        }
+    ' "$mirror_file"
+}
+
+mirror_url_to_probe_target() {
+    local template="$1" repo="$2" filename="$3" url
+    [[ "$template" == https://* && "$template" == *'$repo'* && "$template" == *'$arch'* ]] || return 1
+    url="${template//\$repo/$repo}"
+    url="${url//\$arch/x86_64}"
+    printf '%s/%s\n' "${url%/}" "$filename"
+}
+
+probe_mirror_latency() {
+    local template="$1" probe_url out http_code ttfb size_dl latency_ms
+    probe_url=$(mirror_url_to_probe_target "$template" core core.db) || return 1
+    out=$(LC_ALL=C curl -fsSL --connect-timeout 2 --max-time 3 -o /dev/null \
+        -w '%{http_code} %{time_starttransfer} %{size_download}' "$probe_url" 2>/dev/null) || return 1
+    read -r http_code ttfb size_dl _ <<< "$out"
+    [[ "$http_code" == "200" && "${size_dl:-0}" =~ ^[0-9]+$ ]] && (( size_dl > 0 )) || return 1
+    latency_ms=$(LC_ALL=C awk -v t="$ttfb" 'BEGIN { ms = int(t * 1000 + 0.5); if (ms < 1) ms = 1; print ms }')
+    printf '%s\t%s\n' "$latency_ms" "$template"
+}
+
+probe_mirror_bandwidth() {
+    local template="$1" latency_ms="$2" probe_url out rc=0 http_code ttfb speed_bps size_dl speed_kib
+    probe_url=$(mirror_url_to_probe_target "$template" extra extra.db) || return 1
+    out=$(LC_ALL=C curl -sS --range 0-1048575 --connect-timeout 3 --max-time 4 -o /dev/null \
+        -w '%{http_code} %{time_starttransfer} %{speed_download} %{size_download}' "$probe_url" 2>/dev/null) || rc=$?
+    (( rc == 0 || rc == 28 )) || return 1
+    read -r http_code ttfb speed_bps size_dl _ <<< "$out"
+    [[ "$http_code" == "200" || "$http_code" == "206" ]] || return 1
+    [[ "${size_dl:-0}" =~ ^[0-9]+$ ]] && (( size_dl >= 1024 )) || return 1
+    speed_kib=$(LC_ALL=C awk -v s="$speed_bps" 'BEGIN { k = int(s / 1024 + 0.5); if (k < 0) k = 0; print k }')
+    printf '%s\t%s\t%s\n' "$speed_kib" "$latency_ms" "$template"
+}
+
+rank_mirror_candidates() {
+    local -a candidates=("$@")
+    (( ${#candidates[@]} > 0 )) || {
+        printf '  ✗ 候选镜像列表为空\n' >&2
+        return 1
+    }
+
+    local tmp_dir idx pid
+    local -a pids=() stage1_lines=() stage2_lines=() ranked_lines=()
+    tmp_dir=$(mktemp -d) || return 1
+
+    printf '  ∘ [1/2] 并发探测 %d 个预设镜像延时...\n' "${#candidates[@]}"
+    for idx in "${!candidates[@]}"; do
+        (
+            local line
+            if line=$(probe_mirror_latency "${candidates[$idx]}"); then
+                printf '%s\n' "$line" > "$tmp_dir/$idx.ok"
+            fi
+        ) &
+        pids+=("$!")
+        if (( ${#pids[@]} >= 8 )); then
+            wait "${pids[0]}" || true
+            pids=("${pids[@]:1}")
+        fi
+    done
+    for pid in ${pids[@]+"${pids[@]}"}; do
+        wait "$pid" || true
+    done
+
+    local sorted_stage1=""
+    sorted_stage1=$(cat "$tmp_dir"/*.ok 2>/dev/null | LC_ALL=C sort -t$'\t' -k1,1n | head -n "$MIRROR_STAGE2_TOP" || true)
+    rm -rf -- "$tmp_dir" 2>/dev/null || true
+
+    if [[ -z "$sorted_stage1" ]]; then
+        printf '  ✗ 未检测到可达的 HTTPS 镜像源（请检查网络连通性或保持当前 mirrorlist）\n' >&2
+        return 1
+    fi
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && stage1_lines+=("$line")
+    done <<< "$sorted_stage1"
+
+    local i=0 total_s2="${#stage1_lines[@]}" lat url bw_line
+    for line in "${stage1_lines[@]}"; do
+        i=$(( i + 1 ))
+        IFS=$'\t' read -r lat url <<< "$line"
+        printf '  ∘ [2/2] 带宽测速 (%d/%d): %s\n' "$i" "$total_s2" "$url"
+        if bw_line=$(probe_mirror_bandwidth "$url" "$lat"); then
+            stage2_lines+=("$bw_line")
+        fi
+    done
+
+    if (( ${#stage2_lines[@]} == 0 )); then
+        printf '  ✗ 候选镜像带宽测速均失败，请重试或保持当前 mirrorlist\n' >&2
+        return 1
+    fi
+
+    local sorted_stage2
+    sorted_stage2=$(printf '%s\n' "${stage2_lines[@]}" | LC_ALL=C sort -t$'\t' -k1,1nr -k2,2n)
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && ranked_lines+=("$line")
+    done <<< "$sorted_stage2"
+
+    PLAN_MIRROR_SERVERS=()
+    PLAN_MIRROR_WARNINGS=""
+    local best_speed="" best_lat="" best_url="" spd mark="" rank=0
+    printf '  ∘ 镜像测速排序结果（取前 %d 名写入 mirrorlist）:\n' "$MIRROR_TOP_COUNT"
+    for line in "${ranked_lines[@]}"; do
+        rank=$(( rank + 1 ))
+        IFS=$'\t' read -r spd lat url <<< "$line"
+        if (( rank == 1 )); then
+            best_speed="$spd"
+            best_lat="$lat"
+            best_url="$url"
+        fi
+        if (( rank <= MIRROR_TOP_COUNT )); then
+            PLAN_MIRROR_SERVERS+=("$url")
+            mark=" [入选]"
+        else
+            mark=""
+        fi
+        printf '    %d) %s (延时: %s ms | 速率: %s KiB/s)%s\n' "$rank" "$url" "$lat" "$spd" "$mark"
+    done
+
+    if (( best_lat > MIRROR_MAX_LATENCY_MS || best_speed < MIRROR_MIN_SPEED_KIB )); then
+        PLAN_MIRROR_WARNINGS="最优镜像 (${best_lat} ms, ${best_speed} KiB/s) 未达建议阈值 (<= ${MIRROR_MAX_LATENCY_MS} ms 且 >= ${MIRROR_MIN_SPEED_KIB} KiB/s)；可能是当前 VPS 自身带宽或网络受限，仍按排序写入前 ${#PLAN_MIRROR_SERVERS[@]} 名，请装配后自行排查"
+        printf '  ◊ 警告: %s\n' "$PLAN_MIRROR_WARNINGS" >&2
+    fi
+
+    PLAN_MIRROR_DESC="预设镜像优选 Top ${#PLAN_MIRROR_SERVERS[@]}（主镜像: ${best_url}, ${best_lat} ms, ${best_speed} KiB/s）"
+    if [[ -n "$PLAN_MIRROR_WARNINGS" ]]; then
+        PLAN_MIRROR_DESC="${PLAN_MIRROR_DESC} [低于阈值警告]"
+    fi
+}
+
+collect_mirror_plan() {
+    local tty_fd="$1" current_mirror="" choice=""
+    current_mirror=$(read_current_mirrorlist_primary || true)
+
+    printf '  ∘ 当前 mirrorlist 主镜像: %s\n' "${current_mirror:-未检测到启用镜像}"
+
+    while true; do
+        if ! read -r -u "$tty_fd" -p "  是否测速内置预设镜像池并更新 mirrorlist（Top ${MIRROR_TOP_COUNT}）？[y/N，回车保持当前]: " choice; then
+            printf '\n✗ 未读取到镜像源策略选择，停止执行\n' >&2
+            return 1
+        fi
+        choice=$(trim_ws "$choice")
+        case "${choice:-n}" in
+            n|N)
+                PLAN_MIRROR_MODE="keep"
+                PLAN_MIRROR_SERVERS=()
+                PLAN_MIRROR_WARNINGS=""
+                if [[ -n "$current_mirror" ]]; then
+                    PLAN_MIRROR_DESC="保持当前 mirrorlist (${current_mirror})"
+                else
+                    PLAN_MIRROR_DESC="保持当前 mirrorlist"
+                fi
+                return 0
+                ;;
+            y|Y)
+                if rank_mirror_candidates "${HOST_PRESET_MIRRORS[@]}"; then
+                    PLAN_MIRROR_MODE="preset"
+                    return 0
+                fi
+                ;;
+            *)
+                printf '  ◊ 输入无效 (%s)，请输入 y 或 n（回车保持当前）\n' "$choice" >&2
+                ;;
+        esac
+    done
+}
+
+apply_mirror_plan() {
+    local managed_tag="${1:-$HOST_DEFAULT_MANAGED_TAG}"
+    if [[ "${PLAN_MIRROR_MODE:-keep}" == "keep" || ${#PLAN_MIRROR_SERVERS[@]} -eq 0 ]]; then
+        return 0
+    fi
+    local content="$managed_tag" srv
+    for srv in "${PLAN_MIRROR_SERVERS[@]}"; do
+        content+=$'\n'"Server = $srv"
+    done
+    atomic_write_file "$HOST_MIRRORLIST_PATH" 0644 root:root takeover "$content" "" "$managed_tag"
+    printf '  ✓ 已更新 Pacman 镜像源 (%s，共 %d 条)\n' "$HOST_MIRRORLIST_PATH" "${#PLAN_MIRROR_SERVERS[@]}"
+}
