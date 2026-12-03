@@ -213,6 +213,7 @@ readonly -a HOST_PRESET_MIRRORS=(
     'https://mirrors.kernel.org/archlinux/$repo/os/$arch'
     'https://mirror.fcix.net/archlinux/$repo/os/$arch'
     'https://mirror.leaseweb.net/archlinux/$repo/os/$arch'
+    'https://mirrors.tencentyun.com/archlinux/$repo/os/$arch'
     'https://mirrors.cloud.tencent.com/archlinux/$repo/os/$arch'
     'https://mirrors.aliyun.com/archlinux/$repo/os/$arch'
     'https://repo.huaweicloud.com/archlinux/$repo/os/$arch'

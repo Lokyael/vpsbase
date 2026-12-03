@@ -370,12 +370,13 @@ stage_sudoers() {
         return 0
     fi
     printf '↦ [3] 配置 %s 免密 sudo drop-in...\n' "$TARGET_USER"
-    atomic_write_file /etc/sudoers.d/10-sandbox-sudo 0440 root:root managed "$(cat <<EOF
+    # sudoers 按字典序加载且后匹配覆盖先匹配，须排在 vps2arch 写入的 10-wheel 之后
+    atomic_write_file /etc/sudoers.d/99-sandbox-sudo 0440 root:root managed "$(cat <<EOF
 $SANDBOX_MANAGED_TAG
 $TARGET_USER ALL=(ALL:ALL) NOPASSWD: ALL
 EOF
 )" validate_sudoers_tmp "$SANDBOX_MANAGED_TAG"
-    printf '✓ 免密 sudo 已就绪 (/etc/sudoers.d/10-sandbox-sudo)\n'
+    printf '✓ 免密 sudo 已就绪 (/etc/sudoers.d/99-sandbox-sudo)\n'
 }
 
 render_sandbox_nftables_conf() {
