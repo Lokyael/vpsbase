@@ -81,7 +81,7 @@ sudo nft delete element inet filter ssh_dynamic_ban { [HERE_IP] }
 
 ### 1. 装配与断点续跑
 
-第 `0` 步自动探测当前 `wheel` 用户、当前主镜像、已有 Swap 与当前 SSH 客户端 IPv4，其余按交互提示确认（免密 sudo、镜像测速优选或保持当前、附加包、`herdr-core` 与 SSH 源 IPv4 白名单）；若升级内核导致运行内核模块目录缺失，将在防火墙加载前阻断，`sudo reboot` 后重跑同一命令即可续完：
+第 `0` 步自动探测当前 `wheel` 用户、当前主镜像、已有 Swap、GitHub 直连状态与当前 SSH 客户端 IPv4，其余按交互提示确认（免密 sudo、镜像测速优选或保持当前、附加包、GitHub520 Hosts 自动更新、`herdr-core` 与 SSH 源 IPv4 白名单）；若升级内核导致运行内核模块目录缺失，将在防火墙加载前阻断，`sudo reboot` 后重跑同一命令即可续完：
 
 ```bash
 script=$(mktemp "${TMPDIR:-/tmp}/sandbox-init.XXXXXX")

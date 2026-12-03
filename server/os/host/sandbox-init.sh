@@ -18,6 +18,7 @@ fi
 ensure_sandbox_assets() {
     if [[ -n "${HOST_ASSET_ROOT:-}" && -f "$HOST_ASSET_ROOT/_hostlib.sh" ]] && declare -F atomic_write_file >/dev/null 2>&1; then
         (( ! WITH_HERDR )) || host_ensure_modules "modules/herdr-core.sh"
+        (( ! WITH_GITHUB520 )) || host_ensure_modules "modules/github-hosts.sh"
         return 0
     fi
     if [[ -z "${HOST_ASSET_ROOT:-}" || ! -f "$HOST_ASSET_ROOT/_hostlib.sh" ]]; then
@@ -32,6 +33,7 @@ ensure_sandbox_assets() {
     source "$HOST_ASSET_ROOT/_hostlib.sh"
     local -a needed=("modules/network-swap.sh")
     (( ! WITH_HERDR )) || needed+=("modules/herdr-core.sh")
+    (( ! WITH_GITHUB520 )) || needed+=("modules/github-hosts.sh")
     host_ensure_modules "${needed[@]}"
     # shellcheck source=server/os/host/modules/network-swap.sh
     source "$HOST_ASSET_ROOT/modules/network-swap.sh"
@@ -40,6 +42,10 @@ ensure_sandbox_assets() {
 TARGET_USER=""
 GRANT_NOPASSWD=1
 WITH_HERDR="${WITH_HERDR:-0}"
+WITH_GITHUB520="${WITH_GITHUB520:-0}"
+PLAN_GITHUB520_DESC="${PLAN_GITHUB520_DESC:-跳过}"
+GITHUB_HOSTS_FILE="${GITHUB_HOSTS_FILE:-/etc/hosts}"
+GITHUB_PROBE_MAX_MS="${GITHUB_PROBE_MAX_MS:-800}"
 declare -a EXTRA_PKGS=()
 declare -a RESOLVED_ALLOW_V4=()
 
@@ -52,8 +58,8 @@ usage() {
 用法: sudo bash server/os/host/sandbox-init.sh [--help]
 
 将一台已完成 vps2arch 重装（或已具备 wheel 公钥用户）的 Arch Linux x86-64 主机装配为可丢弃测试/沙盒实机：
-  - 第 0 步前置交互采集并确认：复用既有 wheel 运维用户、免密 sudo、镜像源、Swap、附加包、herdr-core 与 SSH 源 IPv4 白名单
-  - 确认后全程无交互执行软件包安装、BBR/FQ 与 Swap、sudoers 与 nftables 源 IPv4 白名单（含 90 秒回滚保护）
+  - 第 0 步前置交互采集并确认：复用既有 wheel 运维用户、免密 sudo、镜像源、Swap、附加包、GitHub520 Hosts、herdr-core 与 SSH 源 IPv4 白名单
+  - 确认后全程无交互执行软件包安装、BBR/FQ 与 Swap、sudoers、按需 GitHub520/herdr-core 与 nftables 源 IPv4 白名单（含 90 秒回滚保护）
 EOF
 }
 
@@ -276,6 +282,83 @@ collect_allowlist_plan() {
     done
 }
 
+is_github520_managed() {
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled --quiet sandbox-github-hosts.timer 2>/dev/null; then
+        return 0
+    fi
+    [[ -f "$GITHUB_HOSTS_FILE" ]] && grep -Fqx '# managed-by: github-hosts start' "$GITHUB_HOSTS_FILE"
+}
+
+probe_github_direct_reachability() {
+    local tmp_dir pid1="" pid2="" res1="FAIL" res2="FAIL"
+    local -a labels=("github.com" "raw") urls=("https://github.com" "https://raw.githubusercontent.com")
+    tmp_dir=$(mktemp -d) || {
+        printf '无法创建探测临时目录'
+        return 1
+    }
+
+    local idx
+    for idx in 0 1; do
+        (
+            local out="" code="" ttfb="" ms=""
+            if out=$(LC_ALL=C curl -sS -o /dev/null --connect-timeout 2 --max-time 3 \
+                -w '%{http_code} %{time_starttransfer}' "${urls[$idx]}" 2>/dev/null); then
+                read -r code ttfb _ <<< "$out"
+                if [[ "$code" =~ ^[234][0-9]{2}$ && -n "$ttfb" ]]; then
+                    ms=$(LC_ALL=C awk -v t="$ttfb" 'BEGIN { m = int(t * 1000 + 0.5); if (m < 1) m = 1; print m }')
+                    if (( ms <= GITHUB_PROBE_MAX_MS )); then
+                        printf 'OK:%sms\n' "$ms" > "$tmp_dir/$idx"
+                    else
+                        printf 'SLOW:%sms\n' "$ms" > "$tmp_dir/$idx"
+                    fi
+                else
+                    printf 'FAIL:HTTP %s\n' "${code:-000}" > "$tmp_dir/$idx"
+                fi
+            else
+                printf 'FAIL:不可达/超时\n' > "$tmp_dir/$idx"
+            fi
+        ) &
+        if (( idx == 0 )); then pid1=$!; else pid2=$!; fi
+    done
+    wait "$pid1" || true
+    wait "$pid2" || true
+
+    [[ -f "$tmp_dir/0" ]] && res1=$(cat "$tmp_dir/0")
+    [[ -f "$tmp_dir/1" ]] && res2=$(cat "$tmp_dir/1")
+    rm -rf -- "$tmp_dir" 2>/dev/null || true
+
+    printf '%s=%s, %s=%s' "${labels[0]}" "${res1#*:}" "${labels[1]}" "${res2#*:}"
+    [[ "$res1" == OK:* && "$res2" == OK:* ]]
+}
+
+collect_github520_plan() {
+    local tty_fd="$1" default_ans="n" prompt="" probe_detail=""
+    if is_github520_managed; then
+        printf '  ∘ 检测到本机已配置 GitHub520 Hosts 自动更新\n'
+        prompt="是否保留并更新 GitHub520 Hosts 自动更新（每 6 小时同步）？[Y/n]: "
+        default_ans="y"
+    elif probe_detail=$(probe_github_direct_reachability); then
+        printf '  ∘ GitHub 直连探测正常 (%s)\n' "$probe_detail"
+        prompt="是否配置 GitHub520 Hosts 自动更新（默认跳过）？[y/N]: "
+        default_ans="n"
+    else
+        printf '  ∘ GitHub 直连探测异常或高延迟 (%s)\n' "$probe_detail"
+        prompt="是否配置 GitHub520 Hosts 自动更新（建议启用，每 6 小时同步）？[Y/n]: "
+        default_ans="y"
+    fi
+
+    prompt_yes_no "$tty_fd" "$prompt" "$default_ans" " GitHub520 Hosts " WITH_GITHUB520 || return $?
+    if (( WITH_GITHUB520 )); then
+        if [[ "$default_ans" == "y" ]] && is_github520_managed; then
+            PLAN_GITHUB520_DESC="保留并更新（每 6 小时自动同步）"
+        else
+            PLAN_GITHUB520_DESC="启用并配置每 6 小时自动更新"
+        fi
+    else
+        PLAN_GITHUB520_DESC="跳过"
+    fi
+}
+
 collect_sandbox_plan() {
     printf '\n↦ [0] 收集沙盒装配策略并确认摘要...\n'
     local tty_fd="" close_tty=0 rc=0
@@ -286,6 +369,7 @@ collect_sandbox_plan() {
     (( rc != 0 )) || collect_mirror_plan "$tty_fd" || rc=$?
     (( rc != 0 )) || collect_swap_plan "$tty_fd" || rc=$?
     (( rc != 0 )) || collect_pkgs_plan "$tty_fd" || rc=$?
+    (( rc != 0 )) || collect_github520_plan "$tty_fd" || rc=$?
     (( rc != 0 )) || prompt_yes_no "$tty_fd" "是否安装 herdr-core (hc) 持久化终端并配置 systemd --user 常驻？[y/N]: " n " herdr-core " WITH_HERDR || rc=$?
     (( rc != 0 )) || collect_allowlist_plan "$tty_fd" || rc=$?
     if (( rc != 0 )); then
@@ -299,8 +383,9 @@ collect_sandbox_plan() {
     [[ -z "$PLAN_MIRROR_WARNINGS" ]] || printf '     ◊ %s\n' "$PLAN_MIRROR_WARNINGS"
     printf '  3) 内存/Swap: %s\n' "$PLAN_SWAP_DESC"
     printf '  4) 追加软件包: %s\n' "$( (( ${#EXTRA_PKGS[@]} )) && printf '%s' "${EXTRA_PKGS[*]}" || echo "无" )"
-    printf '  5) herdr-core (hc): %s\n' "$( (( WITH_HERDR )) && echo "安装并配置 systemd --user 常驻" || echo "跳过" )"
-    printf '  6) SSH 源 IPv4 白名单: %s\n' "${RESOLVED_ALLOW_V4[*]}"
+    printf '  5) GitHub520 Hosts: %s\n' "$PLAN_GITHUB520_DESC"
+    printf '  6) herdr-core (hc): %s\n' "$( (( WITH_HERDR )) && echo "安装并配置 systemd --user 常驻" || echo "跳过" )"
+    printf '  7) SSH 源 IPv4 白名单: %s\n' "${RESOLVED_ALLOW_V4[*]}"
     printf '==============================================\n'
 
     local confirm=""
@@ -555,8 +640,12 @@ main() {
             printf '↦ [2] 委派 network-swap 模块配置网络参数与 Swap (%s)...\n' "$PLAN_SWAP_MODE"
             bash "$HOST_ASSET_ROOT/modules/network-swap.sh" --swap "$PLAN_SWAP_MODE"
             stage_sudoers
+            if (( WITH_GITHUB520 )); then
+                printf '↦ [4] 委派 github-hosts 模块配置 GitHub520 Hosts 自动更新...\n'
+                bash "$HOST_ASSET_ROOT/modules/github-hosts.sh"
+            fi
             if (( WITH_HERDR )); then
-                printf '↦ [4] 委派 herdr-core 模块安装持久化交互终端...\n'
+                printf '↦ [5] 委派 herdr-core 模块安装持久化交互终端...\n'
                 bash "$HOST_ASSET_ROOT/modules/herdr-core.sh" --user "$TARGET_USER"
             fi
             stage_nftables_allowlist "$ssh_port"
